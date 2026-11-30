@@ -423,20 +423,6 @@ static void setupCommentRecordHook(void) {
 
 #pragma mark - 私聊语音
 
-static NSString *AWECAPrivateTempPath(void) {
-    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"aweca_im"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"im_%.0f.m4a", [[NSDate date] timeIntervalSince1970] * 1000]];
-}
-
-static NSString *AWECAPrivateMaterialize(NSData *data) {
-    if (![data isKindOfClass:[NSData class]] || data.length == 0) return nil;
-    NSString *p = AWECAPrivateTempPath();
-    return [data writeToFile:p atomically:YES] ? p : nil;
-}
-
 static void AWECAPrivateNotePath(NSString *path) {
     AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
     if (!path.length || !enhance.privateEnhanceEnabled) return;
@@ -452,11 +438,6 @@ static void AWECAPrivateNotePath(NSString *path) {
         return;
     }
     [enhance privateBeginForSourcePath:path];
-}
-
-static void AWECACall2(id target, SEL sel, id a, id b) {
-    if (!target || !sel) return;
-    ((void (*)(id, SEL, id, id))objc_msgSend)(target, sel, a, b);
 }
 
 // 私聊终局：imVoiceRecorder:didStopRecordingWithIMVoiceInfo:  id self, SEL, id recorder, id info
