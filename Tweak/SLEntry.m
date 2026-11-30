@@ -2130,6 +2130,40 @@ static UIImage *SLTransparentImage(void) {
     [SLPackMenu showFromAnchor:self];
 }
 
+// 快手加固包上 [AWECAUtils topViewController] 依赖 scene.activationState + isKeyWindow，
+// 多 window / 加固结构下容易返回 nil 或拿到别的 window 的 VC，导致长按被 `if (!top) return;` 吞掉。
+// 这里改成以「球自己所在的 window」为锚点，沿 presented 链下钻到最顶层，稳得多。
+static UIViewController *SLHostForPresent(UIView *anchor) {
+    UIViewController *host = nil;
+    UIWindow *win = anchor.window;
+    if (win) host = win.rootViewController;
+    // 兜底：遍历所有 scene 的 window 找一个有 rootVC 的
+    if (!host) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                if (w.rootViewController) { host = w.rootViewController; break; }
+            }
+            if (host) break;
+        }
+    }
+    if (!host) return nil;
+    // 下钻 presented 链到最顶层；遇到我们自己的设置浮窗就停（那是 isSettingsOpen 的职责）
+    NSInteger guard = 0;
+    while (host.presentedViewController && guard++ < 16) {
+        UIViewController *p = host.presentedViewController;
+        if ([p isKindOfClass:[SLFloatPanelController class]]) break;
+        host = p;
+    }
+    // 容器拆一层，present 到真正的内容 VC 上更稳
+    if ([host isKindOfClass:[UINavigationController class]]) {
+        host = ((UINavigationController *)host).topViewController ?: host;
+    } else if ([host isKindOfClass:[UITabBarController class]]) {
+        host = ((UITabBarController *)host).selectedViewController ?: host;
+    }
+    return host;
+}
+
 - (void)sl_longPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     _longPressAt = CFAbsoluteTimeGetCurrent();
@@ -2145,8 +2179,12 @@ static UIImage *SLTransparentImage(void) {
         _longPressAt = CFAbsoluteTimeGetCurrent();
         return;
     }
-    UIViewController *top = [AWECAUtils topViewController];
-    if (!top) return;
+    UIViewController *top = SLHostForPresent(self);
+    if (!top) top = [AWECAUtils topViewController];   // 极端兜底
+    if (!top) {
+        SLLog(@"长按进设置失败：拿不到宿主 VC");
+        return;
+    }
     [SLFloatPanelController presentSettingsFrom:top];
     // 重新打时间戳：松手时的 touchUpInside 不会再误触发「展开 / 收起」
     _longPressAt = CFAbsoluteTimeGetCurrent();
@@ -2795,15 +2833,24 @@ static SLFloatPanelController *sSLFloatPanel = nil;
     // v0.4.55：设置已开时长按球，topViewController 返回的是设置页本身（它没再 present 东西），
     // 旧判断 host.presentedViewController 拦不住，会叠第二层。改用全局实例判断。
     if (sSLFloatPanel && sSLFloatPanel.presentingViewController) return;
-    // 已经有浮窗开着就不叠第二层，避免连点两次出现两张卡片
-    if (host.presentedViewController) return;
+    // v0.9.19-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
+    // 旧逻辑 host.presentedViewController 非空就直接放弃 —— 长按看起来「没反应」。
+    // 改成沿 presented 链下钻到真正能 present 的顶层 VC；只有那顶层正是我们自己的
+    // 设置浮窗时才放行给上面那道 sSLFloatPanel 判断（不会重复弹）。
+    UIViewController *presenter = host;
+    NSInteger guard = 0;
+    while (presenter.presentedViewController && guard++ < 16) {
+        UIViewController *p = presenter.presentedViewController;
+        if ([p isKindOfClass:[SLFloatPanelController class]]) return;  // 设置已开，别叠第二层
+        presenter = p;
+    }
     SLFloatPanelController *vc = [[SLFloatPanelController alloc] init];
     sSLFloatPanel = vc;
     vc.rootVC = root;
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     // v0.4.54：浮窗盖上来之后把球重新抬到最上层，别让卡片压住它
-    [host presentViewController:vc animated:YES completion:^{
+    [presenter presentViewController:vc animated:YES completion:^{
         SLRaiseFloatButton();
     }];
 }
