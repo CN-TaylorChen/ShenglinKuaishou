@@ -62,15 +62,10 @@ BOOL SLTTSPageArm(NSString *audioPath, double duration, NSData *pcm16k, NSString
     SLFloatPush(SLFloatStateReady);
     SLLog(@"TTS-PAGE armed path=%@ textLen=%lu", audioPath.lastPathComponent, (unsigned long)text.length);
 
-    NSString *armed = [audioPath copy];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
-        if (r.replacementAudioPath && [r.replacementAudioPath isEqualToString:armed]) {
-            [SLVoicePack disarmArmedAudio];
-            SLLog(@"TTS-PAGE armed expired (5min), cleared");
-        }
-    });
+    // v0.1.1：去掉 5 分钟自动过期。快手用户从「合成」到「找到作品→进评论区→录音」
+    // 常常超过 5 分钟，且 iOS 后台挂起会让 dispatch_after 延后到回前台瞬间触发，
+    // 恰好卡在录音前把装填清掉（日志表现：armed 成功，录音时 armedLocal=0、来源无）。
+    // 一次性装填语义改为：用掉才消费、用户主动撤销才清、App 重启才回原声。
     return YES;
 }
 

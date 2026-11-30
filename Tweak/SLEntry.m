@@ -2831,7 +2831,7 @@ static SLFloatPanelController *sSLFloatPanel = nil;
     // v0.4.55：设置已开时长按球，topViewController 返回的是设置页本身（它没再 present 东西），
     // 旧判断 host.presentedViewController 拦不住，会叠第二层。改用全局实例判断。
     if (sSLFloatPanel && sSLFloatPanel.presentingViewController) return;
-    // v0.1.0-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
+    // v0.1.1-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
     // 旧逻辑 host.presentedViewController 非空就直接放弃 —— 长按看起来「没反应」。
     // 改成沿 presented 链下钻到真正能 present 的顶层 VC；只有那顶层正是我们自己的
     // 设置浮窗时才放行给上面那道 sSLFloatPanel 判断（不会重复弹）。
