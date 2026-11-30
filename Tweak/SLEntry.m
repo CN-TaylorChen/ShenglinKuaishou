@@ -2088,22 +2088,20 @@ static UIImage *SLTransparentImage(void) {
     [SLPackMenu sl_repositionForAnchor:self];
 }
 
+static UIViewController *SLHostForPresent(UIView *anchor);   // 前向声明（定义在长按处）
+
 - (void)sl_tap {
-    // 长按刚结束时个别机型还会补一次 touchUpInside，这里挡掉，免得胶囊一展开就被收回
-    if (CFAbsoluteTimeGetCurrent() - _longPressAt < 0.7) return;
-    // v0.4.45：展开态点中间不做任何事 —— 用户要的是「点名字毫无反应，只有按住能拖」。
-    // 收回成球只认图标那一端（_homeBtn → sl_homeTap）。
-    if (self.slExpanded) return;
-    // v0.4.85：合成中球是「只有蓝球」那一档，点它就是「现在就想看进度」——
-    // 直接铺开，不用等满 3 秒。这一档不看语音包开关（关了包也会走 #tts 合成）。
-    if (_ttsPhase == 1) {
-        [self sl_ttsReveal];
+    // v0.1.0 快手版：去掉「单击变胶囊」这层交互，单击球直接进设置。
+    // 长按在快手加固包上拿不到宿主 VC，改以单击为唯一稳定入口。
+    if (CFAbsoluteTimeGetCurrent() - _longPressAt < 0.5) return;
+    UIViewController *top = SLHostForPresent(self);
+    if (!top) top = [AWECAUtils topViewController];
+    if (!top) {
+        SLLog(@"单击进设置失败：拿不到宿主 VC");
         return;
     }
-    // 关掉「启用语音包」后点球不展开，也不弹任何提示：想让球消失是用户的选择，
-    // 不需要每次点都被告知一遍怎么打开设置。
-    if (![SLVoicePack isEnabled]) return;
-    [self sl_expand:YES animated:YES];
+    [SLFloatPanelController presentSettingsFrom:top];
+    _longPressAt = CFAbsoluteTimeGetCurrent();
 }
 
 - (void)sl_homeDown {
@@ -2833,7 +2831,7 @@ static SLFloatPanelController *sSLFloatPanel = nil;
     // v0.4.55：设置已开时长按球，topViewController 返回的是设置页本身（它没再 present 东西），
     // 旧判断 host.presentedViewController 拦不住，会叠第二层。改用全局实例判断。
     if (sSLFloatPanel && sSLFloatPanel.presentingViewController) return;
-    // v0.9.19-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
+    // v0.1.0-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
     // 旧逻辑 host.presentedViewController 非空就直接放弃 —— 长按看起来「没反应」。
     // 改成沿 presented 链下钻到真正能 present 的顶层 VC；只有那顶层正是我们自己的
     // 设置浮窗时才放行给上面那道 sSLFloatPanel 判断（不会重复弹）。
