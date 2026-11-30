@@ -140,11 +140,25 @@
         return NO;
     }
 
-    NSError *error = nil;
-    [[NSFileManager defaultManager] removeItemAtPath:targetPath error:nil];
-    BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:self.replacementAudioPath
-                                                      toPath:targetPath
-                                                       error:&error];
+    // v0.1.2：必须「就地覆写」保留 inode —— 快手在录音完成回调里往往已经用
+    // NSFileHandle / FILE* / AVAsset(NSURL) 打开了旧文件；remove+copy 会换新 inode，
+    // 那些已打开的句柄仍指向被删掉的旧 inode，读出来还是原声（日志 replace ok 却无效）。
+    // dataWithContentsOfFile + writeToFile(atomically:NO) 直接截断写回同一 inode，
+    // 已打开的句柄读到的就是新内容。
+    NSData *data = [NSData dataWithContentsOfFile:self.replacementAudioPath];
+    if (!data.length) return NO;
+
+    // 目标不存在时先创建空文件（writeToFile 会自动建），存在时直接覆写，不 remove。
+    BOOL ok = [data writeToFile:targetPath atomically:NO];
+    if (!ok) {
+        // 极少数情况（只读 / 目录被锁）回退到先建目录再写
+        NSLog(@"AWECA-REPLACE: 就地写失败，回退 create %@", targetPath.lastPathComponent);
+        [[NSFileManager defaultManager] createDirectoryAtPath:[targetPath stringByDeletingLastPathComponent]
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+        ok = [data writeToFile:targetPath atomically:NO];
+    }
+    NSLog(@"AWECA-REPLACE: in-place %@ len=%lu ok=%d", targetPath.lastPathComponent,
+          (unsigned long)data.length, ok ? 1 : 0);
     return ok;
 }
 

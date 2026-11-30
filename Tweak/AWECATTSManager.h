@@ -106,6 +106,8 @@
 
 - (void)saveConfig;
 - (void)loadConfig;
+// v0.1.2：把当前 NSUserDefaults 里的凭证镜像到 Documents，防止设置域被重置后丢失。
+- (void)mirrorConfigToDisk;
 
 #pragma mark - 内置情绪 / 音色导入（v0.4.9）
 

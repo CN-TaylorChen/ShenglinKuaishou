@@ -180,6 +180,8 @@ static NSString *SLBackupDirPath(void) {
         return NO;
     }
     [[AWECATTSManager shared] loadConfig];   // 同步回内存，界面重排后立刻生效
+    // v0.1.2：导入的凭证立刻镜像到 Documents，避免 NSUserDefaults 域被重置后「导入白导了」
+    [[AWECATTSManager shared] mirrorConfigToDisk];
     return YES;
 }
 

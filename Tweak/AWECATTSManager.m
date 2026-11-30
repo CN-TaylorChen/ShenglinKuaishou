@@ -4,6 +4,8 @@
 #import "AWECATTSManager.h"
 #import "AWECAUtils.h"
 #import "AWECAAudioReplacer.h"
+#import "AWECATOSUploader.h"
+#import "AWECARecordEnhance.h"
 #import <UIKit/UIKit.h>
 #import <math.h>
 #import <string.h>
@@ -998,9 +1000,75 @@ static NSString *SLStringOf(id v) {
     [d setObject:self.fishEmotionAll ?: @[] forKey:kAWECFishEmotionAll];
     [d setObject:self.fishEmotionNotes ?: @[] forKey:kAWECFishEmotionNotes];
     [d synchronize];
+
+    // v0.1.2：同步一份镜像到 Documents。快手加固包某些版本会重置 NSUserDefaults
+    // 域（表现为「导入 API 后每次重启就被清空」），镜像文件不受影响。
+    [self mirrorConfigToDisk];
+}
+
+#pragma mark - 配置镜像（防 NSUserDefaults 被重置）
+
++ (NSString *)sl_mirrorPath {
+    return [[AWECAUtils documentsPath] stringByAppendingPathComponent:
+            @"ShenglinKuaishou/api-config-mirror.json"];
+}
+
+- (NSArray<NSString *> *)sl_mirrorKeys {
+    // 覆盖 SLAPIBackup 白名单里的全部凭证 key：「导入 API」后即使 NSUserDefaults
+    // 域被重置，也能从镜像恢复到内存。
+    return @[kAWECATTSAppID, kAWECATTSAccessToken, kAWECATTSVoiceType, kAWECATTSVoiceName,
+             kAWECATTSVolcanoVoiceType, kAWECATTSVolcanoVoiceName,
+             kAWECATTSSpeedRatio, kAWECATTSVolumeRatio, kAWECATTSPitchRatio,
+             kAWECATTSContextText, kAWECATTSDialect, kAWECATTSSilenceMs,
+             kAWECATTSEngine, kAWECFishAPIKey, kAWECFishModel,
+             kAWECFishVoiceType, kAWECFishVoiceName,
+             kAWECFishEmotionSel, kAWECFishEmotionAll, kAWECFishEmotionNotes,
+             kAWECATOSAccessKey, kAWECATOSSecretKey, kAWECATOSBucket, kAWECATOSRegion,
+             kAWECAASRResourceId];
+}
+
+- (void)mirrorConfigToDisk {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *snap = [NSMutableDictionary dictionary];
+    for (NSString *k in [self sl_mirrorKeys]) {
+        id v = [d objectForKey:k];
+        if (v) [snap setObject:v forKey:k];
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:snap options:0 error:nil];
+    if (!json.length) return;
+    NSString *path = [AWECATTSManager sl_mirrorPath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    [json writeToFile:path atomically:YES];
+}
+
+- (void)sl_restoreConfigFromDiskIfNeeded {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *path = [AWECATTSManager sl_mirrorPath];
+    NSData *json = [NSData dataWithContentsOfFile:path];
+    if (!json.length) return;
+    NSDictionary *snap = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+    if (![snap isKindOfClass:[NSDictionary class]] || !snap.count) return;
+    // 只用镜像补齐「当前缺失」的 key，绝不覆盖用户已经填的新值。
+    // 覆盖式恢复会把用户刚改的 key 用旧镜像冲掉，所以逐个判空。
+    NSInteger restored = 0;
+    for (NSString *k in [self sl_mirrorKeys]) {
+        id cur = [d objectForKey:k];
+        BOOL curEmpty = !cur || ([cur isKindOfClass:[NSString class]] && [cur length] == 0);
+        if (!curEmpty) continue;
+        id v = [snap objectForKey:k];
+        if (!v) continue;
+        [d setObject:v forKey:k];
+        restored++;
+    }
+    if (restored > 0) {
+        [d synchronize];
+        NSLog(@"API 凭证从镜像恢复 %ld 项", (long)restored);
+    }
 }
 
 - (void)loadConfig {
+    [self sl_restoreConfigFromDiskIfNeeded];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     self.appID = AWECATrim([d objectForKey:kAWECATTSAppID]);
     self.accessToken = AWECATrim([d objectForKey:kAWECATTSAccessToken]);

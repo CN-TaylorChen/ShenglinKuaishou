@@ -2831,7 +2831,7 @@ static SLFloatPanelController *sSLFloatPanel = nil;
     // v0.4.55：设置已开时长按球，topViewController 返回的是设置页本身（它没再 present 东西），
     // 旧判断 host.presentedViewController 拦不住，会叠第二层。改用全局实例判断。
     if (sSLFloatPanel && sSLFloatPanel.presentingViewController) return;
-    // v0.1.1-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
+    // v0.1.2-ks：快手本身常有常驻弹窗（隐私协议 / 登录引导 / 广告半屏）。
     // 旧逻辑 host.presentedViewController 非空就直接放弃 —— 长按看起来「没反应」。
     // 改成沿 presented 链下钻到真正能 present 的顶层 VC；只有那顶层正是我们自己的
     // 设置浮窗时才放行给上面那道 sSLFloatPanel 判断（不会重复弹）。
@@ -3208,15 +3208,25 @@ static UIWindow *SLKeyWindow(void) {
         }
     }
 #pragma clang diagnostic pop
+    // v0.1.2：快手有启动页/广告/侧滑/登录等一堆临时 window，windowLevel 常比主窗高。
+    // 旧逻辑「挑 windowLevel 最高」会让球跟着每个临时弹窗反复迁移（日志里
+    // moved to top window 刷屏），弹窗一关球就没了 —— 表现为「一会儿有一会儿没有」。
+    // 新规则：只在 UIWindowLevelNormal 的普通窗口里挑，优先 keyWindow、再挑面积最大的；
+    // 没有普通窗口时才退回任意可见窗（极端情况）。
     UIWindow *best = nil;
     for (UIWindow *w in list) {
+        if (w.windowLevel > UIWindowLevelNormal + 1) continue;   // 排除弹窗/浮层级
         if (!best) { best = w; continue; }
-        if (w.windowLevel > best.windowLevel) { best = w; continue; }
-        if (w.windowLevel < best.windowLevel) continue;
-        // 同层级：先看 keyWindow，再看面积（主窗口总是最大的，别把球挂到某个小浮窗上）
         if (w.isKeyWindow != best.isKeyWindow) {
             if (w.isKeyWindow) best = w;
         } else {
+            CGSize a = w.bounds.size, b = best.bounds.size;
+            if (a.width * a.height > b.width * b.height) best = w;
+        }
+    }
+    if (!best) {   // 兜底：确实只有高层窗口时，从中挑面积最大的
+        for (UIWindow *w in list) {
+            if (!best) { best = w; continue; }
             CGSize a = w.bounds.size, b = best.bounds.size;
             if (a.width * a.height > b.width * b.height) best = w;
         }
@@ -3442,8 +3452,18 @@ void SLEnsureFloatButton(void) {
     SLFloatButton *btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
     if (!btn) btn = sSLFloatBtn;   // 可能还挂在已经被换下去的旧窗口上
     if (btn && btn.superview != w) {
-        // v0.4.37：窗口被换（启动页 / 广告窗关掉、场景重建）时把球迁到新的顶层窗口，
-        // 否则球跟着旧窗一起消失，而且在新窗口里找不到 tag、只能等下次冷启动。
+        // v0.1.2：当前窗口还活着就别搬。旧逻辑发现球不在 SLKeyWindow 就立刻迁，
+        // 但 SLKeyWindow 在快手多 window 间会抖动，导致球被反复 remove/add、
+        // 跟着临时弹窗闪现闪隐。现在只有「当前宿主窗口已不在窗口列表里 / 已隐藏」
+        // 这种真的没的地方了才迁移。
+        UIWindow *cur = btn.window;
+        BOOL curAlive = (cur && !cur.hidden && cur.alpha >= 0.02 &&
+                         [cur isKindOfClass:[UIWindow class]]);
+        if (curAlive) {
+            // 球所在窗口仍可见：保持不动，只更新全局引用
+            sSLFloatBtn = btn;
+            return;
+        }
         [btn removeFromSuperview];
         btn.center = SLClampFloatPos(btn.center, w.bounds.size);
         [w addSubview:btn];
