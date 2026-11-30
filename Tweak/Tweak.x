@@ -1,0 +1,560 @@
+// 声音替换 Hook — 快手版（14.10.40 赛博版 / com.jiangjia.gif）
+// 类名/方法签名经 IPA Mach-O 类名表 + selector 表实测确认。
+// 抖音版靠 AWECommentAudioRecorderController.audioFilePath 定点替换；
+// 快手的评论语音统一走 createVoiceAttachmentWithFilePath:duration: 建附件，
+// 因此替换落在该入口（原始文件就地覆盖），后续上传/时长计算都读真实内容。
+
+#import "AWECAHeaders.h"
+#import "AWECAUtils.h"
+#import "AWECADownloadManager.h"
+#import "AWECAAudioReplacer.h"
+#import "AWECACommentHeaderButton.h"
+#import "AWECARecordEnhance.h"
+#import "AWECATTSManager.h"
+#import "SLEntry.h"
+#import "SLLog.h"
+#import "SLWatchOnce.h"
+#import "SLProfile.h"
+#import "SLBallCommand.h"
+#import "SLVoicePack.h"
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <UIKit/UIKit.h>
+
+static void setupAttachmentHook(void);
+static void setupCommentRecordHook(void);
+static void setupIMRecordHook(void);
+
+// 悬浮球状态桥
+static void SLFloatPush(SLFloatState st) {
+    if ([NSThread isMainThread]) {
+        SLFloatSetState(st);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ SLFloatSetState(st); });
+    }
+}
+static void SLFloatPushResult(BOOL ok) {
+    (void)ok;
+    SLFloatPush(SLFloatStateIdle);
+}
+
+#pragma mark - 设置页 ↔ 替换槽 桥
+
+#define kSLKuaishouEnabledKey @"SLEnhanceEnabled"
+
+BOOL SLTTSPageIsEnabled(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    return [d objectForKey:kSLKuaishouEnabledKey] ? [d boolForKey:kSLKuaishouEnabledKey] : YES;
+}
+
+BOOL SLTTSPageArm(NSString *audioPath, double duration, NSData *pcm16k, NSString *text) {
+    (void)duration;
+    (void)pcm16k;
+    if (![audioPath isKindOfClass:[NSString class]] || audioPath.length == 0) return NO;
+    AWECAAudioReplacer *replacer = [AWECAAudioReplacer shared];
+    replacer.replacementAudioPath = audioPath;
+    replacer.ttsAudioPath = nil;
+    replacer.enabled = YES;
+    [replacer saveState];
+
+    [SLVoicePack setOneShotPending:YES];
+    [SLVoicePack setArmedSource:SLArmedSourceAI];
+    SLFloatPush(SLFloatStateReady);
+    SLLog(@"TTS-PAGE armed path=%@ textLen=%lu", audioPath.lastPathComponent, (unsigned long)text.length);
+
+    NSString *armed = [audioPath copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
+        if (r.replacementAudioPath && [r.replacementAudioPath isEqualToString:armed]) {
+            [SLVoicePack disarmArmedAudio];
+            SLLog(@"TTS-PAGE armed expired (5min), cleared");
+        }
+    });
+    return YES;
+}
+
+void SLClearArmedAudio(void) {
+    [SLVoicePack disarmArmedAudio];
+    SLLog(@"armed audio cleared by UI");
+}
+
+void SLPackPrewarm(void) {
+    if (![SLVoicePack isEnabled]) return;
+    NSDictionary *pack = [SLVoicePack activePack];
+    if (!pack) return;
+    NSString *path = [SLVoicePack pathOfPack:pack];
+    if (!path.length) return;
+    double dur = [AWECAUtils audioDurationAtPath:path];
+    if (dur <= 0.05) {
+        SLLog(@"PACK prewarm 包不可用: %@", path.lastPathComponent);
+        return;
+    }
+    SLLog(@"PACK prewarm ok %@ %.2fs", path.lastPathComponent, dur);
+}
+
+static BOOL sSLHookPreview = NO;    // createVoiceAttachmentWithFilePath:duration:
+static BOOL sSLHookIconBtn = NO;    // 评论麦克风按钮（快手可选入口）
+
+NSString *SLHookStatusSummary(void) {
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    [list addObject:@"录音器"];
+    [list addObject:@"上传管理"];
+    if (sSLHookPreview) [list addObject:@"附件替换"];
+    if (sSLHookIconBtn) [list addObject:@"录音按钮"];
+    return [NSString stringWithFormat:@"已装钩子：%@", [list componentsJoinedByString:@"  "]];
+}
+
+NSString *SLRuntimeStateSummary(void) {
+    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
+    AWECAAudioReplacer *replacer = [AWECAAudioReplacer shared];
+    NSString *slot = replacer.replacementAudioPath;
+    unsigned long long sz = 0;
+    if (slot.length) {
+        sz = [[[NSFileManager defaultManager] attributesOfItemAtPath:slot error:nil][NSFileSize] unsignedLongLongValue];
+    }
+    NSInteger src = (NSInteger)[SLVoicePack armedSource];
+    NSString *srcName = (src == SLArmedSourcePack) ? @"语音包"
+                      : (src == SLArmedSourceAI) ? @"AI 语音" : @"无";
+    return [NSString stringWithFormat:@"增强 %@ · 替换 %@ · 槽位 %@ · 来源 %@ · %lluKB",
+            enhance.enhanceEnabled ? @"开" : @"关",
+            replacer.enabled ? @"开" : @"关",
+            slot.length ? slot.lastPathComponent : @"空",
+            srcName, sz / 1024];
+}
+
+#pragma mark - 通用工具
+
+static NSString *AWECAPathFromValue(id v) {
+    if ([v isKindOfClass:[NSString class]]) return [(NSString *)v length] ? (NSString *)v : nil;
+    if ([v isKindOfClass:[NSURL class]]) return [(NSURL *)v path];
+    return nil;
+}
+
+// 运行时安全取值：不依赖编译期类型，避免快手私有类签名漂移
+static id AWECASafeGet(id obj, NSString *name) {
+    if (!obj || !name.length) return nil;
+    SEL s = NSSelectorFromString(name);
+    if (![obj respondsToSelector:s]) return nil;
+    @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        return [obj performSelector:s];
+#pragma clang diagnostic pop
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+// 从 VoiceInfo / IMVoiceInfo 等私有对象里挖出音频路径（KVC 多候选 key）
+static NSString *AWECAAudioPathFromInfo(id info) {
+    if (!info) return nil;
+    NSArray *keys = @[@"audioPath", @"filePath", @"recordFilePath", @"audioFilePath",
+                      @"voicePath", @"path", @"url", @"fileURL", @"localPath"];
+    for (NSString *k in keys) {
+        @try {
+            NSString *p = AWECAPathFromValue([info valueForKey:k]);
+            if (p.length && [[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
+        } @catch (NSException *e) {}
+    }
+    // 有些结构路径藏在 voiceInfo / attachment 子对象里
+    @try {
+        id sub = [info valueForKey:@"voiceInfo"];
+        if (sub && sub != info) return AWECAAudioPathFromInfo(sub);
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+// 找出实现了某个 selector 的所有类（运行时探测，规避加固导致的类元数据缺失）
+static NSArray<Class> *AWECAClassesImplementing(SEL sel, BOOL includeSuper) {
+    NSMutableArray *result = [NSMutableArray array];
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return result;
+    Class *classes = (Class *)malloc(sizeof(Class) * count);
+    objc_getClassList(classes, count);
+    for (int i = 0; i < count; i++) {
+        Class c = classes[i];
+        Method m = class_getInstanceMethod(c, sel);
+        if (!m) continue;
+        if (!includeSuper) {
+            Class sup = class_getSuperclass(c);
+            Method pm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+            if (pm && method_getImplementation(pm) == method_getImplementation(m)) continue;
+        }
+        NSString *name = NSStringFromClass(c);
+        if ([name hasPrefix:@"UI"] || [name hasPrefix:@"NS"] || [name hasPrefix:@"__"]) continue;
+        [result addObject:c];
+    }
+    free(classes);
+    return result;
+}
+
+// 用 block 替换一个 selector 的 IMP（保存原 IMP 供调用）
+typedef void (^AWECASwizzleBlock)(id self, SEL sel, ...);
+static NSMutableDictionary *gOrigIMP = nil;
+
+static void AWECASwizzleClass(Class cls, SEL sel, IMP newIMP) {
+    if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), NSStringFromSelector(sel)];
+    if ([gOrigIMP objectForKey:key]) return;   // 已替换
+    IMP orig = method_getImplementation(m);
+    [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+    method_setImplementation(m, newIMP);
+    SLLog(@"SWIZZLE %@ %@", NSStringFromClass(cls), NSStringFromSelector(sel));
+}
+
+static IMP AWECAGetOrigIMP(Class cls, SEL sel) {
+    if (!gOrigIMP) return NULL;
+    NSString *selName = NSStringFromSelector(sel);
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(cls), selName];
+    NSValue *v = [gOrigIMP objectForKey:key];
+    if (v) return (IMP)[v pointerValue];
+    // 兜底：对象可能是 KVO 子类 / Swift 桥接，class 不匹配时按 selector 找任一条
+    for (NSString *k in gOrigIMP) {
+        if ([k hasSuffix:[NSString stringWithFormat:@"|%@", selName]]) {
+            return (IMP)[[gOrigIMP objectForKey:k] pointerValue];
+        }
+    }
+    return NULL;
+}
+
+#pragma mark - 评论语音：附件创建入口替换（核心）
+
+// createVoiceAttachmentWithFilePath:duration: 的实现者（运行时探测）
+static Class sAttachmentClass = Nil;
+
+static void hook_createAttachment(id self, SEL _cmd, NSString *filePath, double duration) {
+    NSString *path = AWECAPathFromValue(filePath);
+    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
+    AWECAAudioReplacer *replacer = [AWECAAudioReplacer shared];
+
+    if (path.length) {
+        SLLog(@"CMT attach path=%@ exists=%d armedLocal=%d replacerOn=%d enh=%d armed=%d",
+              path.lastPathComponent,
+              (int)[[NSFileManager defaultManager] fileExistsAtPath:path],
+              [enhance hasArmedLocalAudio], replacer.enabled,
+              enhance.enhanceEnabled, enhance.armed);
+
+        // ① 装填了本地音频（语音包 / 本地文件 / 文字合成）：直接换文件，跑赢上传。
+        // 必须在 %orig 之前换——原生随后读该文件建附件并起上传。
+        if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
+            BOOL done = [replacer replaceAudioAtPath:path];
+            SLLog(@"CMT attach direct-replace %@ target=%@", done ? @"ok" : @"失败", path.lastPathComponent);
+            [enhance consumeArmedLocalAudio];
+            SLFloatPushResult(done);
+            if (!done) [AWECAUtils showToast:@"替换失败，保留原声"];
+        }
+        // ② 自动 ASR+TTS：异步流水线，附件已建但内容随后就地覆盖（快手上传稍晚，实测可用）
+        else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
+            SLFloatPush(SLFloatStateSynthesizing);
+            [enhance beginIfNeededAtPath:path];
+        }
+        // ③ 流水线合成结果兜底替换（脏槽由 shouldSkipStickyReplaceForPath 拦掉）
+        else if (![enhance shouldSkipStickyReplaceForPath:path] && [enhance hasArmedLocalAudio]) {
+            BOOL done = [replacer replaceAudioAtPath:path];
+            SLLog(@"CMT attach sticky-replace %@", done ? @"ok" : @"失败");
+            SLFloatPushResult(done);
+        } else {
+            SLFloatPush(SLFloatStateIdle);
+        }
+    }
+
+    // 每个类调自己的原实现（多类实现同一 selector 时不能共用全局 orig）
+    IMP orig = AWECAGetOrigIMP([self class], _cmd);
+    if (!orig) orig = AWECAGetOrigIMP(sAttachmentClass, _cmd);
+    if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, filePath, duration);
+}
+
+static void setupAttachmentHook(void) {
+    SEL sel = @selector(createVoiceAttachmentWithFilePath:duration:);
+    NSArray *classes = AWECAClassesImplementing(sel, NO);
+    if (classes.count == 0) {
+        SLLog(@"HOOK 附件替换：找不到 createVoiceAttachmentWithFilePath:duration: 的实现类");
+        return;
+    }
+    for (Class c in classes) {
+        Method m = class_getInstanceMethod(c, sel);
+        if (m) {
+            AWECASwizzleClass(c, sel, (IMP)hook_createAttachment);
+            if (!sAttachmentClass) sAttachmentClass = c;
+            sSLHookPreview = YES;
+            SLLog(@"HOOK 附件替换 ok -> %@", NSStringFromClass(c));
+        }
+    }
+}
+
+#pragma mark - 评论语音：录音状态（delegate 回调）
+
+// voiceCommentRecorderDidFinishWithVoiceInfo: 录音完成，voiceInfo 已带落盘路径
+// 完成时立即处理替换/合成，让球状态与附件创建同步，不必等 createVoiceAttachment。
+static void hook_voiceDidFinish(id self, SEL _cmd, id voiceInfo) {
+    NSString *path = AWECAAudioPathFromInfo(voiceInfo);
+    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
+    if (path.length) {
+        SLLog(@"CMT didFinish path=%@ armedLocal=%d enh=%d cancel=%d",
+              path.lastPathComponent, [enhance hasArmedLocalAudio],
+              enhance.enhanceEnabled, enhance.cancelledTake);
+        if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
+            BOOL done = [[AWECAAudioReplacer shared] replaceAudioAtPath:path];
+            [enhance consumeArmedLocalAudio];
+            SLFloatPushResult(done);
+            SLLog(@"CMT didFinish replace %@", done ? @"ok" : @"失败");
+        } else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
+            SLFloatPush(SLFloatStateSynthesizing);
+            [enhance beginIfNeededAtPath:path];
+        } else {
+            SLFloatPush(SLFloatStateIdle);
+        }
+    }
+    IMP orig = AWECAGetOrigIMP([self class], _cmd);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, voiceInfo);
+}
+
+static void hook_voiceDidStop(id self, SEL _cmd, id voiceInfo) {
+    NSString *path = AWECAAudioPathFromInfo(voiceInfo);
+    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
+    if (path.length) {
+        SLLog(@"CMT didStop path=%@ armedLocal=%d enh=%d", path.lastPathComponent,
+              [enhance hasArmedLocalAudio], enhance.enhanceEnabled);
+        // 装填了本地音频：在 VoiceInfo 落地前就地替换，双保险
+        if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
+            BOOL done = [[AWECAAudioReplacer shared] replaceAudioAtPath:path];
+            [enhance consumeArmedLocalAudio];
+            SLFloatPushResult(done);
+            SLLog(@"CMT didStop replace %@", done ? @"ok" : @"失败");
+        } else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
+            SLFloatPush(SLFloatStateSynthesizing);
+            [enhance beginIfNeededAtPath:path];
+        }
+    }
+    IMP orig = AWECAGetOrigIMP([self class], _cmd);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, voiceInfo);
+}
+
+static void setupCommentRecordHook(void) {
+    NSArray *sels = @[@"voiceCommentRecorderDidFinishWithVoiceInfo:",
+                      @"commentVoiceRecorderDidStopRecordingWithVoiceInfo:"];
+    for (NSString *name in sels) {
+        SEL sel = NSSelectorFromString(name);
+        NSArray *classes = AWECAClassesImplementing(sel, NO);
+        IMP imp = (IMP)([name containsString:@"DidStop"] ? hook_voiceDidStop : hook_voiceDidFinish);
+        for (Class c in classes) {
+            AWECASwizzleClass(c, sel, imp);
+            SLLog(@"SWIZZLE comment %@ -> %@", name, NSStringFromClass(c));
+        }
+    }
+    // 录音开始（无参）：推红球
+    SEL startSel = @selector(voiceCommentPanelDidStartRecording);
+    for (Class c in AWECAClassesImplementing(startSel, NO)) {
+        Method m = class_getInstanceMethod(c, startSel);
+        IMP orig = method_getImplementation(m);
+        NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), NSStringFromSelector(startSel)];
+        if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+        if ([gOrigIMP objectForKey:key]) continue;
+        [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+        method_setImplementation(m, imp_implementationWithBlock(^(id s){
+            [[AWECARecordEnhance shared] markCommentTakeStarted];
+            SLFloatPush(SLFloatStateRecording);
+            IMP o = AWECAGetOrigIMP([s class], startSel);
+            if (o) ((void (*)(id, SEL))o)(s, startSel);
+        }));
+        SLLog(@"SWIZZLE start -> %@", NSStringFromClass(c));
+    }
+    // 录音倒计时（带 1 参）：推红球
+    SEL countSel = NSSelectorFromString(@"voiceCommentRecorderDidEnterCountdown:");
+    for (Class c in AWECAClassesImplementing(countSel, NO)) {
+        Method m = class_getInstanceMethod(c, countSel);
+        IMP orig = method_getImplementation(m);
+        NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), NSStringFromSelector(countSel)];
+        if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+        if ([gOrigIMP objectForKey:key]) continue;
+        [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+        method_setImplementation(m, imp_implementationWithBlock(^(id s, id v){
+            [[AWECARecordEnhance shared] markCommentTakeStarted];
+            SLFloatPush(SLFloatStateRecording);
+            IMP o = AWECAGetOrigIMP([s class], countSel);
+            if (o) ((void (*)(id, SEL, id))o)(s, countSel, v);
+        }));
+        SLLog(@"SWIZZLE countdown -> %@", NSStringFromClass(c));
+    }
+    // 带 1 个参数的取消回调
+    NSArray *cancelSels1 = @[@"voiceCommentRecorderDidCancelWithError:"];
+    for (NSString *name in cancelSels1) {
+        SEL sel = NSSelectorFromString(name);
+        for (Class c in AWECAClassesImplementing(sel, NO)) {
+            Method m = class_getInstanceMethod(c, sel);
+            IMP orig = method_getImplementation(m);
+            NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), name];
+            if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+            if ([gOrigIMP objectForKey:key]) continue;
+            [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+            method_setImplementation(m, imp_implementationWithBlock(^(id s, id err){
+                [[AWECARecordEnhance shared] markCommentTakeCancelled];
+                SLFloatPush(SLFloatStateIdle);
+                IMP o = AWECAGetOrigIMP([s class], sel);
+                if (o) ((void (*)(id, SEL, id))o)(s, sel, err);
+            }));
+            SLLog(@"SWIZZLE cancel %@ -> %@", name, NSStringFromClass(c));
+        }
+    }
+    // 无参数取消回调
+    NSArray *cancelSels0 = @[@"voiceCommentPanelDidStopRecording"];
+    for (NSString *name in cancelSels0) {
+        SEL sel = NSSelectorFromString(name);
+        for (Class c in AWECAClassesImplementing(sel, NO)) {
+            Method m = class_getInstanceMethod(c, sel);
+            IMP orig = method_getImplementation(m);
+            NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), name];
+            if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+            if ([gOrigIMP objectForKey:key]) continue;
+            [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+            method_setImplementation(m, imp_implementationWithBlock(^(id s){
+                [[AWECARecordEnhance shared] markCommentTakeCancelled];
+                SLFloatPush(SLFloatStateIdle);
+                IMP o = AWECAGetOrigIMP([s class], sel);
+                if (o) ((void (*)(id, SEL))o)(s, sel);
+            }));
+            SLLog(@"SWIZZLE cancel %@ -> %@", name, NSStringFromClass(c));
+        }
+    }
+}
+
+#pragma mark - 私聊语音
+
+static NSString *AWECAPrivateTempPath(void) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"aweca_im"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"im_%.0f.m4a", [[NSDate date] timeIntervalSince1970] * 1000]];
+}
+
+static NSString *AWECAPrivateMaterialize(NSData *data) {
+    if (![data isKindOfClass:[NSData class]] || data.length == 0) return nil;
+    NSString *p = AWECAPrivateTempPath();
+    return [data writeToFile:p atomically:YES] ? p : nil;
+}
+
+static void AWECAPrivateNotePath(NSString *path) {
+    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
+    if (!path.length || !enhance.privateEnhanceEnabled) return;
+    if ([AWECARecordEnhance isPluginOwnedPath:path]) return;
+    if (enhance.privateSkipOnce) {
+        SLLog(@"IM 重放，跳过预转换 %@", path.lastPathComponent);
+        return;
+    }
+    if (!enhance.privateArmed) [enhance markPrivateTakeStarted];
+    enhance.privateRecordPath = path;
+    if ([enhance hasArmedLocalAudio]) {
+        SLLog(@"IM 已装填，跳过预转换 %@", path.lastPathComponent);
+        return;
+    }
+    [enhance privateBeginForSourcePath:path];
+}
+
+static void AWECACall2(id target, SEL sel, id a, id b) {
+    if (!target || !sel) return;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(target, sel, a, b);
+}
+
+// 私聊终局：imVoiceRecorder:didStopRecordingWithIMVoiceInfo:  id self, SEL, id recorder, id info
+static void hook_imDidStop(id self, SEL _cmd, id recorder, id info) {
+    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
+    NSString *path = AWECAAudioPathFromInfo(info);
+    if (!path.length) path = AWECAPathFromValue(AWECASafeGet(recorder, @"url"));
+    SLLog(@"IM didStop path=%@ armed=%d", path.lastPathComponent, enhance.privateArmed);
+    @try { AWECAPrivateNotePath(path); } @catch (NSException *e) {}
+
+    // 装填本地音频：私聊发送点即唯一替换处，就地覆盖后放行原生发送
+    if (path.length && !enhance.privateSkipOnce && [enhance hasArmedLocalAudio]) {
+        BOOL done = [[AWECAAudioReplacer shared] replaceAudioAtPath:path];
+        [enhance consumeArmedLocalAudio];
+        SLFloatPushResult(done);
+        SLLog(@"IM 直替换 %@ path=%@", done ? @"ok" : @"失败", path.lastPathComponent);
+    }
+    IMP orig = AWECAGetOrigIMP([self class], _cmd);
+    if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, recorder, info);
+}
+
+static void setupIMRecordHook(void) {
+    SEL sel = @selector(imVoiceRecorder:didStopRecordingWithIMVoiceInfo:);
+    for (Class c in AWECAClassesImplementing(sel, NO)) {
+        if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+        Method m = class_getInstanceMethod(c, sel);
+        IMP orig = method_getImplementation(m);
+        NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), NSStringFromSelector(sel)];
+        if ([gOrigIMP objectForKey:key]) continue;
+        [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+        method_setImplementation(m, (IMP)hook_imDidStop);
+        SLLog(@"SWIZZLE IM %@", NSStringFromClass(c));
+    }
+    // 私聊录音器落盘兜底
+    SEL finish = @selector(audioRecorderDidFinishRecording:successfully:);
+    for (Class c in AWECAClassesImplementing(finish, NO)) {
+        NSString *cn = NSStringFromClass(c);
+        if (![cn containsString:@"Voice"] && ![cn containsString:@"IM"]) continue;
+        // 只挂 KSIMVoiceRecorder 系
+        if (![cn hasPrefix:@"KSIM"]) continue;
+        if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
+        Method m = class_getInstanceMethod(c, finish);
+        IMP orig = method_getImplementation(m);
+        NSString *key = [NSString stringWithFormat:@"%@|%@", cn, NSStringFromSelector(finish)];
+        if ([gOrigIMP objectForKey:key]) continue;
+        [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
+        method_setImplementation(m, imp_implementationWithBlock(^(id s, id rec, BOOL ok){
+            IMP o = AWECAGetOrigIMP([s class], finish);
+            if (o) ((void (*)(id, SEL, id, BOOL))o)(s, finish, rec, ok);
+            if (!ok) return;
+            NSString *p = AWECAPathFromValue(AWECASafeGet(rec, @"url"));
+            if (p.length) AWECAPrivateNotePath(p);
+        }));
+        SLLog(@"SWIZZLE IM recorder %@", cn);
+    }
+}
+
+#pragma mark - 装配入口
+
+// 可重复装配所有运行时 swizzle：每个装配点按 class|selector 去重，
+// 冷启动早期没找到的类可在 didFinishLaunching 后补装。
+static void SLInstallAllSwizzles(void) {
+    setupAttachmentHook();
+    setupCommentRecordHook();
+    setupIMRecordHook();
+}
+
+%ctor {
+    @autoreleasepool {
+        [AWECAUtils ensureDirectoriesExist];
+        [AWECAAudioReplacer shared];
+        [AWECARecordEnhance shared];
+
+        // 冷启动早期先装一次；快手 Swift/KMP 类可能懒加载，
+        // 再在 didFinishLaunching 补一次（内部幂等，重复无害）。
+        SLInstallAllSwizzles();
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+            object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ SLInstallAllSwizzles(); });
+        }];
+        AWECASetupCommentHeaderButton();
+
+        SLLog(@"==== 声临·快手版 loaded into %@ ====",
+              [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
+        SLLog(@"log file = %@", [SLLog filePath] ?: @"(不可写)");
+        SLLog(@"bundle container = %@", [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]);
+        @try { SLStartEntryWatcher(); } @catch (NSException *e) {
+            SLLog(@"悬浮球装配失败: %@", e);
+        }
+        @try { SLBallCommandStart(); } @catch (NSException *e) {
+            SLLog(@"#ball 口令装配失败: %@", e);
+        }
+        @try { SLWatchOnceStart(); } @catch (NSException *e) {
+            SLLog(@"相册闪图装配失败: %@", e);
+        }
+        @try { SLProfileStart(); } @catch (NSException *e) {
+            SLLog(@"主页伪装装配失败: %@", e);
+        }
+    }
+}
