@@ -391,6 +391,54 @@ static void SLBallHandleChange(NSNotification *note) {
     }
 }
 
+// 把三层钩子挂到「真实运行时的 UIApplication 类」和 UIApplication 本身
+static void SLInstallSendHooks(void) {
+    SEL actSel = @selector(sendAction:to:from:forEvent:);
+    SEL ctlSel = @selector(sendAction:to:forEvent:);
+    SEL evSel = @selector(sendEvent:);
+    // 注意：constructor 跑的时候 sharedApplication 可能还是 nil，
+    // 直接 @[NSStringFromClass(...)] 会因为插进 nil 抛异常 —— 整包在启动时就崩。
+    NSMutableArray *names = [NSMutableArray array];
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (app) {
+            NSString *cn = NSStringFromClass(object_getClass(app));
+            if (cn.length) [names addObject:cn];
+        }
+    } @catch (NSException *e) {}
+    if (!names.count) {
+        NSString *cn = NSStringFromClass([UIApplication class]);
+        if (cn.length) [names addObject:cn];
+    }
+    if (![names containsObject:NSStringFromClass([UIApplication class])]) {
+        [names addObject:NSStringFromClass([UIApplication class])];
+    }
+    for (NSString *cn in names) {
+        Class cls = NSClassFromString(cn);
+        if (!cls) continue;
+        BOOL a = NO, c = NO, e = NO;
+        Method m1 = class_getInstanceMethod(cls, actSel);
+        if (m1 && !sSLOrigAppSend) {
+            sSLOrigAppSend = method_getImplementation(m1);
+            method_setImplementation(m1, (IMP)hook_appSendAction);
+            a = YES;
+        }
+        Method m2 = class_getInstanceMethod([UIControl class], ctlSel);
+        if (m2 && !sSLOrigCtlSend) {
+            sSLOrigCtlSend = method_getImplementation(m2);
+            method_setImplementation(m2, (IMP)hook_ctlSendAction);
+            c = YES;
+        }
+        Method m3 = class_getInstanceMethod(cls, evSel);
+        if (m3 && !sSLOrigAppSendEvent) {
+            sSLOrigAppSendEvent = method_getImplementation(m3);
+            method_setImplementation(m3, (IMP)hook_appSendEvent);
+            e = YES;
+        }
+        SLLog(@"SL-MOMO: 钩子 %@ sendAction=%d UIControl=%d sendEvent=%d", cn, a ? 1 : 0, c ? 1 : 0, e ? 1 : 0);
+    }
+}
+
 void SLBallCommandStart(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -406,40 +454,15 @@ void SLBallCommandStart(void) {
                             }
                         }];
         }
-        // v0.1.11：快手把 UIApplication 换成了自己的子类（并可能重写 sendEvent:/sendAction:），
-        // 只挂 [UIApplication class] 就会被它绕过去。两个类都挂一遍，谁在链上谁生效。
-        SEL actSel = @selector(sendAction:to:from:forEvent:);
-        SEL ctlSel = @selector(sendAction:to:forEvent:);
-        SEL evSel = @selector(sendEvent:);
-        NSArray *clsList = @[NSStringFromClass(object_getClass([UIApplication sharedApplication])),
-                             NSStringFromClass([UIApplication class])];
-        NSMutableArray *uniq = [NSMutableArray array];
-        for (NSString *cn in clsList) {
-            if (!cn.length || [uniq containsObject:cn]) continue;
-            [uniq addObject:cn];
-            Class cls = NSClassFromString(cn);
-            if (!cls) continue;
-            BOOL a = NO, c = NO, e = NO;
-            Method m1 = class_getInstanceMethod(cls, actSel);
-            if (m1 && !sSLOrigAppSend) {
-                sSLOrigAppSend = method_getImplementation(m1);
-                method_setImplementation(m1, (IMP)hook_appSendAction);
-                a = YES;
+        // v0.1.11：快手把 UIApplication 换成了自己的子类（也可能重写 sendEvent:/sendAction:），
+        // 只挂 [UIApplication class] 会被绕过去。真实子类在启动时才存在，所以先挂一次，1.5s 后再补挂一次。
+        SLInstallSendHooks();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @try { SLInstallSendHooks(); } @catch (NSException *e) {
+                SLLog(@"SL-MOMO: 补挂异常 %@", e.reason);
             }
-            Method m2 = class_getInstanceMethod([UIControl class], ctlSel);
-            if (m2 && !sSLOrigCtlSend) {
-                sSLOrigCtlSend = method_getImplementation(m2);
-                method_setImplementation(m2, (IMP)hook_ctlSendAction);
-                c = YES;
-            }
-            Method m3 = class_getInstanceMethod(cls, evSel);
-            if (m3 && !sSLOrigAppSendEvent) {
-                sSLOrigAppSendEvent = method_getImplementation(m3);
-                method_setImplementation(m3, (IMP)hook_appSendEvent);
-                e = YES;
-            }
-            SLLog(@"SL-MOMO: 钩子 %@ sendAction=%d UIControl=%d sendEvent=%d", cn, a ? 1 : 0, c ? 1 : 0, e ? 1 : 0);
-        }
+        });
         SLLog(@"SL-MOMO: 当前口令词=%@", SLTTSCommandWord());
         SLLog(@"SL-MOMO: #ball command ready");
     });
