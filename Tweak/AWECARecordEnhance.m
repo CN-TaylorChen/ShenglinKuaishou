@@ -70,6 +70,7 @@ static NSString *AWECAASRCodeHint(NSString *code) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *snapMap;
 // 当前在飞流水线对应的源路径（取消精确作废用：只有取消的是"这一条"才作废流水线）
 @property (nonatomic, copy) NSString *inFlightSourcePath;
+@property (nonatomic, copy) NSString *lastASRText;   // 供「装填给下一条」时做文案
 // 已被用户取消、尚未等到结果的排队 waiter 的流水线路径（按路径精确取消，不再用全局 abort 串台）
 @property (nonatomic, strong) NSMutableSet<NSString *> *abortedWaiterPaths;
 @end
@@ -471,6 +472,22 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
             self.lastEnhancedStamp = nil;
         }
     }
+    // v0.1.15：私聊这条录音的合成没赶上发送窗口 —— 把成品装进槽位，
+    // 用户再按住说一句（任意长短）就会直接换成这条合成音发出去。
+    if (ok && self.armOnFinish && self.armSourcePath.length) {
+        NSString *armedFrom = self.armSourcePath;
+        self.armOnFinish = NO;
+        self.armSourcePath = nil;
+        double dur = [AWECAUtils audioDurationAtPath:path];
+        BOOL armed = (dur > 0.2) ? SLTTSPageArm(path, dur, nil, self.lastASRText ?: @"") : NO;
+        SLLog(@"IM 合成完成，装填给下一条 armed=%d dur=%.2f src=%@",
+              armed, dur, armedFrom.lastPathComponent);
+        if (armed) [AWECAUtils showToast:@"合成好了一条，按住说话再发一句就是这条音色" duration:2.0];
+    } else if (!ok && self.armOnFinish) {
+        self.armOnFinish = NO;
+        self.armSourcePath = nil;
+    }
+
     [self flushWaitersOk:ok path:path message:msg];
 
     // 结论落在胶囊上：成功直接收球（颜色由胶囊自己按槽位落定）；失败原地转红并给一次重试。
@@ -516,6 +533,7 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
             [weakSelf finishPipelineOk:NO path:path message:error.length ? error : @"识别失败，已保留原声"];
             return;
         }
+        weakSelf.lastASRText = text;
         SLLog(@"ASR ok len=%lu text=%@", (unsigned long)text.length,
               text.length > 40 ? [[text substringToIndex:40] stringByAppendingString:@"…"] : text);
         SLFloatTTSPhase(@"合成中");
@@ -563,27 +581,12 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
 // 等该源路径的流水线收尾（最多 seconds 秒），成功就把成品就地写回源文件。
 // 主线程上必须「泵」runloop：流水线的完成回调都在主队列，直接 sleep 会把自己锁死。
 - (BOOL)applyFinishedEnhancementToSourcePath:(NSString *)sourcePath
-                                     timeout:(NSTimeInterval)seconds
                                     duration:(double *)outDuration {
     if (!sourcePath.length) return NO;
     NSString *snap = self.snapMap[sourcePath];
-    if (!snap.length) {
-        SLLog(@"IM 回写：无快照 %@", sourcePath.lastPathComponent);
-        return NO;
-    }
-    BOOL isMain = [NSThread isMainThread];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
-    while ([deadline timeIntervalSinceNow] > 0) {
-        if (!self.busy || ![self.inFlightPath isEqualToString:snap]) break;
-        if (isMain) {
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-        } else {
-            [NSThread sleepForTimeInterval:0.02];
-        }
-    }
+    if (!snap.length) return NO;
     if (![self.lastEnhancedPath isEqualToString:snap]) {
-        SLLog(@"IM 回写放弃：合成未完成 %@", sourcePath.lastPathComponent);
+        // 还没合成完：不等待，直接把这条交给「装填给下一条」兜底
         return NO;
     }
     double dur = 0;

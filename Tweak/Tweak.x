@@ -593,13 +593,20 @@ static void hook_imDidStop(id self, SEL _cmd, id recorder, id info) {
 
     // 自动 ASR+TTS（录音转语音）：流水线跑在插件私有副本上，成品必须就地写回
     // 这份真实录音文件，否则快手传上去的还是原声（v0.1.13 的实测现象）。
+    // 绝不在这里阻塞：主线程一停，流水线自己的上传回调也跟着停（v0.1.14 实测：
+    // 等 8 秒把 TOS 上传饿到 9 秒后才发起，最后音还是原声）。
+    // 已经合成完的直接就地写回；没完成的转「装填给下一条」。
     if (path.length && !enhance.privateSkipOnce && enhance.privateEnhanceEnabled &&
         [enhance isEnhancingSourcePath:path]) {
         double autoDur = 0;
-        SLLog(@"IM 等待合成 %@", path.lastPathComponent);
-        BOOL wrote = [enhance applyFinishedEnhancementToSourcePath:path timeout:8.0 duration:&autoDur];
-        SLLog(@"IM 自动合成回写 %@ dur=%.2f", wrote ? @"ok" : @"失败", autoDur);
-        if (wrote) AWECAFixVoiceInfoDuration(info, autoDur);
+        if ([enhance applyFinishedEnhancementToSourcePath:path duration:&autoDur]) {
+            SLLog(@"IM 自动合成回写 ok dur=%.2f", autoDur);
+            AWECAFixVoiceInfoDuration(info, autoDur);
+        } else if (enhance.armOnFinish == NO) {
+            enhance.armOnFinish = YES;
+            enhance.armSourcePath = path;
+            SLLog(@"IM 合成未完成，装填给下一条 path=%@", path.lastPathComponent);
+        }
     }
 
     // 装填本地音频：私聊发送点即唯一替换处，就地覆盖后放行原生发送
@@ -672,7 +679,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.14 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.15 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。

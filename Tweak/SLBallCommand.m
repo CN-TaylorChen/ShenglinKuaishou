@@ -151,6 +151,33 @@ static NSString *SLViewTexts(UIView *v) {
 
 static UIView *sSLLastInputView = nil;   // v0.1.11：强引用，弱引用被清空后所有钩子都会静默
 
+// v0.1.15：口令的「待发送」快照。
+// 实测 tap 时 SLResolveInput 常常返回 nil（快手输入框此刻可能被移出窗口树），
+// 于是发送拦截一次都进不去（日志里全是 tap-noinput）。把最近一次命中的
+// 输入框/原文/正文缓存下来，点发送时哪怕解析不到输入框也能拦。
+static UIView *sSLPendingView = nil;
+static NSString *sSLPendingRaw = nil;
+static NSString *sSLPendingText = nil;
+
+static void SLPendingUpdate(id view, NSString *raw) {
+    NSString *cmd = raw.length ? SLCommandText(raw) : nil;
+    if (cmd.length && [view isKindOfClass:[UIView class]]) {
+        sSLPendingView = (UIView *)view;
+        sSLPendingRaw = raw;
+        sSLPendingText = cmd;
+    } else if (!raw.length) {
+        sSLPendingView = nil;
+        sSLPendingRaw = nil;
+        sSLPendingText = nil;
+    }
+}
+
+static void SLPendingClear(void) {
+    sSLPendingView = nil;
+    sSLPendingRaw = nil;
+    sSLPendingText = nil;
+}
+
 static NSArray<UIWindow *> *SLAllWindows(void) {
     NSMutableArray *arr = [NSMutableArray array];
     if (@available(iOS 13.0, *)) {
@@ -230,6 +257,25 @@ static BOOL SLHitInInputBar(UIView *hit, UIView *input) {
     return NO;
 }
 
+// 快手私聊的文字发送是键盘右下角那颗 return 键，属于键盘窗口而不是输入条：
+// 命中点落在键盘窗口内、且视图里带「发送/send」文字，就认。
+// 兜底再宽一点：键盘窗口内、屏幕右侧 30% 且下方 45% 的 UIControl —— 只有口令待发送时才会走到这里。
+static BOOL SLLooksLikeKeyboardSend(UIView *hit) {
+    if (!hit) return NO;
+    UIWindow *w = hit.window;
+    NSString *wc = w ? NSStringFromClass([w class]) : @"";
+    if (![wc containsString:@"TextEffect"] && ![wc containsString:@"Keyboard"]) return NO;
+    NSString *t = [[SLViewTexts(hit) lowercaseString] copy];
+    if (t.length && ([t containsString:@"发送"] || [t containsString:@"send"])) return YES;
+    if ([hit isKindOfClass:[UIControl class]]) {
+        CGRect hr = [hit convertRect:hit.bounds toView:nil];
+        CGRect wr = w.bounds;
+        if (CGRectGetMidX(hr) > CGRectGetWidth(wr) * 0.70 &&
+            CGRectGetMidY(hr) > CGRectGetHeight(wr) * 0.55) return YES;
+    }
+    return NO;
+}
+
 static BOOL SLLooksLikeSendClass(id sender) {
     if (![sender isKindOfClass:[UIView class]]) return NO;
     UIView *v = (UIView *)sender;
@@ -269,6 +315,7 @@ static BOOL SLTakeOverCommand(id input, NSString *raw) {
     } @finally {
         sSLSendingCommand = NO;
     }
+    SLPendingClear();
     SLLog(@"SL-MOMO: 发送拦截 -> 合成口令 len=%lu text=%@", (unsigned long)cmdText.length, cmdText);
     SLQuickTTSFromTextWithRestore(cmdText, ^{
         SLLog(@"SL-MOMO: 合成失败，文字回填输入框，不发送");
@@ -284,27 +331,13 @@ static IMP sSLOrigAppSendEvent = NULL;
 static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
     @try {
         UIView *input = SLResolveInput();
-        // v0.1.14 诊断：点击结束时若一个输入框都没解析到，说明「输入框被我方缓存丢了」，
-        // 与「用户压根没点发送」是两回事，必须分开记，否则日志只有沉默。
-        if (event && event.type == UIEventTypeTouches && !input) {
-            for (UITouch *t in event.allTouches) {
-                if (t.phase != UITouchPhaseEnded) continue;
-                UIWindow *w = t.window;
-                if (!w) continue;
-                CGPoint p = [t locationInView:w];
-                UIView *hit = [w hitTest:p withEvent:event];
-                static NSTimeInterval sLastNoInput = 0;
-                NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-                if (now - sLastNoInput > 0.8) {
-                    sLastNoInput = now;
-                    SLLog(@"SL-MOMO: tap-noinput hit=%@ pt=%.0f,%.0f", NSStringFromClass([hit class]), p.x, p.y);
-                }
-                break;
-            }
-        }
-        if (event && event.type == UIEventTypeTouches && input && !sSLSendingCommand) {
-            NSString *raw = SLBallRawText(input);
-            if (SLCommandText(raw).length) {
+        // v0.1.15：解析不到输入框时退回「最近一次命中口令的那个输入框」
+        if (!input) input = sSLPendingView;
+        if (event && event.type == UIEventTypeTouches && !sSLSendingCommand &&
+            (input || sSLPendingRaw.length)) {
+            NSString *raw = input ? SLBallRawText(input) : nil;
+            if (!raw.length) raw = sSLPendingRaw;
+            if (raw.length && SLCommandText(raw).length) {
                 for (UITouch *t in event.allTouches) {
                     if (t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) continue;
                     UIWindow *w = t.window;
@@ -313,11 +346,16 @@ static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
                     UIView *hit = [w hitTest:p withEvent:event];
                     if (!hit) continue;
                     BOOL sendish = SLLooksLikeSend(hit) || SLLooksLikeSendClass(hit) ||
-                                   SLHitInInputBar(hit, input);
-                    SLLog(@"SL-MOMO: tap hit=%@ sendish=%d texts=%@",
-                          NSStringFromClass([hit class]), sendish ? 1 : 0,
-                          [(SLViewTexts(hit) ?: @"") stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
-                    if (sendish && SLTakeOverCommand(input, raw)) {
+                                   SLLooksLikeKeyboardSend(hit) ||
+                                   (input && SLHitInInputBar(hit, input));
+                    SLLog(@"SL-MOMO: tap hit=%@ win=%@ sendish=%d texts=%@ pt=%.0f,%.0f",
+                          NSStringFromClass([hit class]),
+                          hit.window ? NSStringFromClass([hit.window class]) : @"(nil)",
+                          sendish ? 1 : 0,
+                          [(SLViewTexts(hit) ?: @"") stringByReplacingOccurrencesOfString:@"\n" withString:@" "],
+                          p.x, p.y);
+                    if (sendish && input && SLTakeOverCommand(input, raw)) {
+                        SLPendingClear();
                         return;   // 不调原实现 → 这次点击被吞掉
                     }
                 }
@@ -414,6 +452,8 @@ static void SLBallHandleChange(NSNotification *note) {
         SLLog(@"CHG cls=%@ len=%lu text=%@ word=%@", NSStringFromClass([obj class]),
               (unsigned long)raw.length, raw, SLTTSCommandWord());
     }
+    SLPendingUpdate(obj, raw);
+
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
 
     // 兼容 v0.1.7 的老姿势：文本以 # 结尾立刻合成（这条路径用户验证过是通的，
@@ -432,6 +472,7 @@ static void SLBallHandleChange(NSNotification *note) {
                 sSLBallBusy = NO;
             }
             SLLog(@"SL-MOMO: 尾部#触发合成 text=%@", cmdEarly);
+            SLPendingClear();
             SLQuickTTSFromText(cmdEarly);
             return;
         }

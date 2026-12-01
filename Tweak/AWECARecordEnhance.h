@@ -87,9 +87,12 @@
 // 快手真正上传的是录音器原始文件，于是「识别成功但发出去还是原声」。
 // 发送时机（didStop）调用下面两个方法：等合成完，再把成品就地写回原文件。
 - (BOOL)isEnhancingSourcePath:(NSString *)sourcePath;
+// 只写「已经合成完」的：发送时机调用，绝不等待（阻塞主线程会把流水线自己的回调饿死）
 - (BOOL)applyFinishedEnhancementToSourcePath:(NSString *)sourcePath
-                                     timeout:(NSTimeInterval)seconds
                                     duration:(double *)outDuration;
+// 这条没赶上发送：合成完成后把成品装填给下一条录音（用户再按住说一句就发这条音色）
+@property (nonatomic, assign) BOOL armOnFinish;
+@property (nonatomic, copy) NSString *armSourcePath;
 
 - (void)beginIfNeededAtPath:(NSString *)path;
 - (void)waitForEnhancedPath:(NSString *)path

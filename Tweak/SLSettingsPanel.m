@@ -250,9 +250,9 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
     (void)tv;
     // 音色与合成：评论开关 + 私聊开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 文本转语音 + 语音包
-    if (section == 0) return 10;
+    if (section == 0) return 11;   // v0.1.15：合成口令提到本组第 3 行
     if (section == 1) return 1;   // 主页外观：主页伪装
-    if (section == 2) return 4;   // 其它：悬浮球图标 + API 凭证 + 运行日志 + 语音口令
+    if (section == 2) return 3;   // 其它：悬浮球图标 + API 凭证 + 运行日志
     return 0;
 }
 
@@ -348,6 +348,11 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             cell.accessoryView = sw;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (ip.row == 2) {
+            // v0.1.15：口令从「其它」组底部提到这里，和录音开关放一起，一眼能找到
+            cell.textLabel.text = @"合成口令";
+            cell.detailTextLabel.text = SLTTSCommandWord();
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (ip.row == 3) {
             cell.textLabel.text = @"合成引擎";
             UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"火山引擎", @"Fish Audio"]];
             seg.frame = CGRectMake(0, 0, 186, 30);
@@ -355,21 +360,21 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             [seg addTarget:self action:@selector(sl_engineChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (ip.row == 3) {
+        } else if (ip.row == 4) {
             NSString *voice = mgr.fishEngine
                 ? (mgr.fishVoiceName.length ? mgr.fishVoiceName : @"未选择，点这里添加")
                 : (mgr.voiceName.length ? mgr.voiceName : @"未选择");
             cell.textLabel.text = @"音色";
             cell.detailTextLabel.text = voice;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row == 4) {
+        } else if (ip.row == 5) {
             cell.textLabel.text = @"情绪";
             cell.detailTextLabel.text = mgr.fishEmotionSel.count
                 ? [NSString stringWithFormat:@"已选 %lu 个", (unsigned long)mgr.fishEmotionSel.count]
                 : @"未启用";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row >= 5 && ip.row <= 7) {
-            NSInteger kind = ip.row - 5;                 // 5 语速 · 6 音量 · 7 音调
+        } else if (ip.row >= 6 && ip.row <= 8) {
+            NSInteger kind = ip.row - 6;                 // 6 语速 · 7 音量 · 8 音调
             cell.textLabel.text = SLRatioTitle(kind);
             if (kind == SLRatioKindPitch && mgr.fishEngine) {
                 // FishAudio 的 prosody 只有 speed/volume，没有音高；置灰而不是给个滑不动的假滑块
@@ -380,12 +385,12 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             } else {
                 cell.accessoryView = [self sl_ratioAccessory:kind];
             }
-        } else if (ip.row == 8) {
+        } else if (ip.row == 9) {
             // 音频来源并入本组；文字用系统默认色，不再着蓝。
             cell.textLabel.text = @"文本转语音";
             cell.detailTextLabel.text = @"输入文字";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row == 9) {
+        } else if (ip.row == 10) {
             cell.textLabel.text = @"语音包";
             if (![SLVoicePack isOneShotPending]) {
                 cell.detailTextLabel.text = @"原声";
@@ -434,10 +439,8 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        // v0.1.10：照陌陌版做成「合成口令」一行，右侧显示当前词，点进去改（默认 #tts）
-        cell.textLabel.text = @"合成口令";
-        cell.detailTextLabel.text = SLTTSCommandWord();
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.text = @"";
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
 
@@ -449,20 +452,24 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 
     // 2 段结构 —— 音色与合成（含音频来源）/ 其它
     if (ip.section == 0) {                                  // 音色与合成
-        if (ip.row == 3) {                                  // 音色
+        if (ip.row == 2) {                                  // 合成口令
+            [self sl_editCommandWord];
+            return;
+        }
+        if (ip.row == 4) {                                  // 音色
             AWECATTSVoiceListController *vc = [[AWECATTSVoiceListController alloc] init];
             vc.fishMode = [AWECATTSManager shared].fishEngine;   // 跟着引擎走，否则只能看到火山音色
             [self.navigationController pushViewController:vc animated:YES];
             return;
         }
-        if (ip.row == 4) {                                  // 情绪
+        if (ip.row == 5) {                                  // 情绪
             AWECATTSVoiceListController *vc = [[AWECATTSVoiceListController alloc] init];
             vc.emotionMode = YES;
             [self.navigationController pushViewController:vc animated:YES];
             return;
         }
-        if (ip.row >= 5 && ip.row <= 7) {                        // 语速 / 音量 / 音调
-            NSInteger kind = ip.row - 5;
+        if (ip.row >= 6 && ip.row <= 8) {                        // 语速 / 音量 / 音调
+            NSInteger kind = ip.row - 6;
             if (kind == SLRatioKindPitch && [AWECATTSManager shared].fishEngine) {
                 [AWECAUtils showToast:@"FishAudio 没有音调参数，切回火山引擎可用" duration:2.0];
                 return;
@@ -470,11 +477,11 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             [self sl_editRatio:kind];
             return;
         }
-        if (ip.row == 8) {                                  // 文本转语音
+        if (ip.row == 9) {                                  // 文本转语音
             [self.navigationController pushViewController:[[SLTTSComposeController alloc] init] animated:YES];
             return;
         }
-        if (ip.row == 9) {                                  // 语音包
+        if (ip.row == 10) {                                  // 语音包
             [self.navigationController pushViewController:[[SLVoicePackController alloc] init] animated:YES];
             return;
         }
@@ -487,10 +494,6 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     }
 
     if (ip.section == 2) {                                  // 其它
-        if (ip.row == 3) {                                  // 合成口令
-            [self sl_editCommandWord];
-            return;
-        }
         if (ip.row == 0) {                                  // 悬浮球图标
             [self.navigationController pushViewController:[[SLFloatIconController alloc] init] animated:YES];
             return;
