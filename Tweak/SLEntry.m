@@ -307,8 +307,6 @@ static UIImage *SLTransparentImage(void) {
 // v0.1.19：长按主球扇出的三颗快捷键球（引擎 / 语音包 / 设置），姿态照搬 ShenglinVcam 的长按扇：
 // 球贴哪条边，扇口就朝屏幕内侧张开，球沿弧排布，手指滑到哪颗哪颗高亮，松手执行；
 // 在同一颗球上停留满 0.6s 再松手走「二级动作」（引擎→音色列表，语音包→包列表）。
-static SLFanKSView *sSLFanView = nil;   // v0.1.19 长按扇（当前展开中的那一张）
-
 @interface SLFanKSView : UIView
 - (instancetype)initWithHostSize:(CGSize)hostSize ballCenter:(CGPoint)center;
 - (void)sl_show;
@@ -317,6 +315,8 @@ static SLFanKSView *sSLFanView = nil;   // v0.1.19 长按扇（当前展开中�
 @property (nonatomic, readonly) NSInteger slPicked;    // 松手落点，-1 = 没落在任何球上
 @property (nonatomic, readonly) BOOL slDwelled;        // 松手时是否已停留满 0.6s
 @end
+
+static SLFanKSView *sSLFanView = nil;   // v0.1.19 长按扇（当前展开中的那一张）
 
 @interface SLFloatButton : UIButton
 @property (nonatomic, assign) BOOL slExpanded;
@@ -3985,7 +3985,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
         UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(c.x - kSLFanBall / 2, c.y - kSLFanBall / 2, kSLFanBall, kSLFanBall)];
         ball.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
         ball.layer.cornerRadius = kSLFanBall / 2;
-        ball.layer.cornerCurve = kCALayerCornerCurveCircular;
+        ball.layer.cornerCurve = kCACornerCurveCircular;
         ball.layer.borderWidth = 1.0;
         ball.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
         ball.layer.shadowColor = [UIColor blackColor].CGColor;
