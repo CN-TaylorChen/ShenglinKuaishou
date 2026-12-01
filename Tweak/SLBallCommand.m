@@ -114,6 +114,25 @@ static NSString *SLViewTexts(UIView *v) {
     return s;
 }
 
+static UIView *sSLLastInputView = nil;   // v0.1.11：强引用，弱引用被清空后所有钩子都会静默
+
+static NSArray<UIWindow *> *SLAllWindows(void) {
+    NSMutableArray *arr = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            [arr addObjectsFromArray:((UIWindowScene *)sc).windows];
+        }
+    }
+    if (!arr.count) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (UIWindow *w in [UIApplication sharedApplication].windows) [arr addObject:w];
+#pragma clang diagnostic pop
+    }
+    return arr;
+}
+
 static UIView *SLScanInputs(UIView *root, BOOL commandOnly) {
     if (!root || root.hidden || root.alpha < 0.01) return nil;
     if ([root isKindOfClass:[UITextView class]] || [root isKindOfClass:[UITextField class]]) {
@@ -136,11 +155,11 @@ static UIView *SLResolveInput(void) {
         NSString *t = SLBallRawText(sSLLastInputView);
         if (t.length) return sSLLastInputView;
     }
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+    for (UIWindow *w in SLAllWindows()) {
         UIView *r = SLScanInputs(w, YES);
         if (r) return r;
     }
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+    for (UIWindow *w in SLAllWindows()) {
         UIView *r = SLScanInputs(w, NO);
         if (r && [r isFirstResponder]) return r;
     }
@@ -187,7 +206,7 @@ static BOOL SLLooksLikeSendClass(id sender) {
     return NO;
 }
 
-static UIView *sSLLastInputView = nil;   // v0.1.11：改强引用，弱引用被清空后所有钩子都会静默
+
 static IMP sSLOrigAppSend = NULL;
 static BOOL sSLSendingCommand = NO;
 
