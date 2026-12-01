@@ -75,6 +75,35 @@ static UIImage *SLThinSliderThumb(void) {
 #endif
 #define SLVersion SL_VERSION_STR
 
+// v0.1.17：编译期注入在某些构建下拿不到值（标题栏一直显示旧号），
+// 所以再补一条运行期路径：直接读 dpkg 状态文件里本包的 Version，装的是哪个 deb 就显示哪个版本。
+static NSString *SLInstalledVersion(void) {
+    NSString *env = SL_VERSION_STR;
+    if (env.length && ![env isEqualToString:@"?"]) return env;
+    NSArray *paths = @[@"/var/lib/dpkg/status",
+                       @"/var/jb/var/lib/dpkg/status",
+                       @"/private/var/lib/dpkg/status",
+                       @"/private/var/jb/var/lib/dpkg/status"];
+    for (NSString *p in paths) {
+        NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!txt.length) continue;
+        NSRange r = [txt rangeOfString:@"Package: com.taylorchen.shenglinkuaishou"];
+        if (r.location == NSNotFound) continue;
+        NSString *tail = [txt substringFromIndex:r.location];
+        NSRange end = [tail rangeOfString:@"\n\n"];
+        if (end.location != NSNotFound) tail = [tail substringToIndex:end.location];
+        for (NSString *line in [tail componentsSeparatedByString:@"\n"]) {
+            NSString *t = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if ([t.lowercaseString hasPrefix:@"version:"]) {
+                NSString *v = [t substringFromIndex:8];
+                v = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (v.length) return v;
+            }
+        }
+    }
+    return @"?";
+}
+
 // v0.4.52：单元格玻璃色搬到 SLGlass（全站二级页共用同一个数），这里不再重复定义。
 
 #pragma mark - 语速 / 音量 / 音调
@@ -179,8 +208,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     [name sizeToFit];
 
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectZero];
-    NSString *verStr = SLVersion;
-    if (!verStr.length) verStr = @"?";       // 编译期没注入版本号时不要伪装成旧版本
+    NSString *verStr = SLInstalledVersion();   // 优先编译期注入，取不到就读 dpkg 里安装的版本
     ver.text = [NSString stringWithFormat:@"v%@", verStr];
     ver.font = [UIFont systemFontOfSize:11];
     ver.textColor = [UIColor secondaryLabelColor];
