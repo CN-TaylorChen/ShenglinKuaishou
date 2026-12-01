@@ -58,6 +58,7 @@ make            # 产物 ShenglinKuaishou.dylib
 
 ## 版本记录
 
+- **v0.1.12**：修 v0.1.11 的启动闪退 —— `@[NSStringFromClass(object_getClass([UIApplication sharedApplication]))]` 在 constructor 阶段 `sharedApplication` 还是 nil，`NSStringFromClass(Nil)` 返回 nil，往字面量数组里插 nil 直接抛异常。改成 nil 安全收集，并把装配拆成 `SLInstallSendHooks()`：启动挂一次、1.5 秒后补挂一次（那时真实 UIApplication 子类才存在）。
 - **v0.1.11**：口令彻底重做判定链 —— 输入框改强引用 + 缓存失效时全窗口扫「含口令的输入框」；钩子按快手自己的 `UIApplication` 子类挂（原来只挂 `UIApplication`，子类重写就绕过去了），`sendAction`/`UIControl`/`sendEvent` 三层都挂并逐个打结果；输入框出现 `#` 就打原文诊断。设置页标题改「声临 · 快手版」，版本号改由 Makefile 用 control 的 `PACKAGE_VERSION` 注入，不再手写常量。
 - **v0.1.10**：语音气泡秒数显示 0 —— 快手这个字段是**毫秒**，原来写了 1.3 被当成 1ms；改成按原值量级自动判单位，并 dump 一次 `VOICE-INFO` 便于核对字段名。发送拦截补 `UIControl sendAction:to:forEvent:` 一层 + 「输入框同一行右侧」判定 + `ctlSend`/`tap hit=` 诊断；设置页口令改成陌陌式「合成口令」一行、点进去弹窗修改。
 - **v0.1.9**：修双声道 PCM 喂给编码器时步长写死成单声道，导致音频被腰斩（「替换成功但只有 0 秒」）；回验增加「时长必须接近原长」的判定。口令发送拦截加第二层：除 `UIApplication sendAction:` 外再挂 `sendEvent:`，按点击落点判断发送键（快手自绘按钮不走 sendAction），并打出 `tap hit=` 诊断。
