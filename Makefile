@@ -21,6 +21,7 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/SLAPIBackup.m \
 	Tweak/SLTrimController.m \
 	Tweak/SLPCMTool.m \
+	Tweak/SLKSAudioWriter.m \
 	Tweak/SLPipeline.m \
 	Tweak/SLAMREncoder.m \
 	Tweak/SLVoicePack.m \
