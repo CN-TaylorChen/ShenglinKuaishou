@@ -3201,6 +3201,19 @@ static UIWindow *SLKeyWindow(void);
 @implementation SLFloatWindow
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeFirstResponder { return NO; }
+
+// v0.1.4：空区域必须由**窗口自己**返回 nil，否则整屏都点不动。
+// UIView.hitTest 在子视图全都没命中时会返回调用者本身 —— 对窗口来说就是
+// 「这只窗口认领了这次触摸」，哪怕它是全透明的、没有任何手势，触摸也就此断在
+// 这一层，下面的 App 窗口一个都收不到。容器视图里返回 nil 只能挡住容器，
+// 挡不住窗口那一步兜底。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (!v) return nil;
+    if (v == self) return nil;                              // 只有窗口自己命中 → 放行
+    if (v == self.rootViewController.view) return nil;      // 只有空容器命中 → 放行
+    return v;
+}
 @end
 
 @implementation SLFloatHostView
