@@ -58,6 +58,7 @@ make            # 产物 ShenglinKuaishou.dylib
 
 ## 版本记录
 
+- **v0.1.13**：口令词改用「文件优先 + defaults 兜底」双写（`Documents/ShenglinKuaishou/command_word.txt`），解决重启回到 `#tts`；判定同时接受自定义词和 `#tts`；恢复 v0.1.7「尾部 `#` 立即合成」的兜底路径；文本变化无条件打 `CHG cls=… text=… word=…` 诊断。录音转语音补 `TOS 上传开始/结果`、`ASR submit status`、`ASR 中止：未配置 TOS` 三条日志。
 - **v0.1.12**：修 v0.1.11 的启动闪退 —— `@[NSStringFromClass(object_getClass([UIApplication sharedApplication]))]` 在 constructor 阶段 `sharedApplication` 还是 nil，`NSStringFromClass(Nil)` 返回 nil，往字面量数组里插 nil 直接抛异常。改成 nil 安全收集，并把装配拆成 `SLInstallSendHooks()`：启动挂一次、1.5 秒后补挂一次（那时真实 UIApplication 子类才存在）。
 - **v0.1.11**：口令彻底重做判定链 —— 输入框改强引用 + 缓存失效时全窗口扫「含口令的输入框」；钩子按快手自己的 `UIApplication` 子类挂（原来只挂 `UIApplication`，子类重写就绕过去了），`sendAction`/`UIControl`/`sendEvent` 三层都挂并逐个打结果；输入框出现 `#` 就打原文诊断。设置页标题改「声临 · 快手版」，版本号改由 Makefile 用 control 的 `PACKAGE_VERSION` 注入，不再手写常量。
 - **v0.1.10**：语音气泡秒数显示 0 —— 快手这个字段是**毫秒**，原来写了 1.3 被当成 1ms；改成按原值量级自动判单位，并 dump 一次 `VOICE-INFO` 便于核对字段名。发送拦截补 `UIControl sendAction:to:forEvent:` 一层 + 「输入框同一行右侧」判定 + `ctlSend`/`tap hit=` 诊断；设置页口令改成陌陌式「合成口令」一行、点进去弹窗修改。
