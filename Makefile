@@ -14,6 +14,7 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/SLGlass.m \
 	Tweak/SLAlignBox.m \
 	Tweak/SLLog.m \
+	Tweak/SLPrefs.m \
 	Tweak/SLLogViewController.m \
 	Tweak/SLWatchOnce.m \
 	Tweak/SLProfile.m \
