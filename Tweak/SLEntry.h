@@ -90,6 +90,7 @@ void SLQuickTTSFromText(NSString *text);
 void SLQuickTTSFromTextWithRestore(NSString *text, void (^onFail)(void));
 BOOL SLQuickAuditionArmed(void);
 NSString *SLTTSCommandWord(void);
+void SLSetTTSCommandWord(NSString *word);
 
 @interface SLFloatIconController : UITableViewController
 @end

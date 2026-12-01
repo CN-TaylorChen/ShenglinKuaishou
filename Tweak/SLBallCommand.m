@@ -77,8 +77,39 @@ static NSString *SLBallMatchToken(NSString *scan, NSRange *outRange) {
 //   输入框里打「<口令词> 文字」，按发送 → 拦下来 → 合成 → 弹试听；
 //   合成失败就把文字原样放回输入框，这条不发出去。
 // 口令词可自定义（设置页「语音口令」，默认 #tts）。
+// v0.1.13：NSUserDefaults 在这个 App 里存不住口令词（重启就回到 #tts），
+// 改成「文件优先 + defaults 兜底」双写：文件在 Documents/ShenglinKuaishou/command_word.txt，
+// 只要文档目录还在，口令词就不会丢。
+static NSString *SLCommandWordDir(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/ShenglinKuaishou"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *SLCommandWordFilePath(void) {
+    return [SLCommandWordDir() stringByAppendingPathComponent:@"command_word.txt"];
+}
+
+void SLSetTTSCommandWord(NSString *word) {
+    NSString *w = [word stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (w.length) {
+        [d setObject:w forKey:@"SLTTSCommandWord"];
+        [w writeToFile:SLCommandWordFilePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        [d removeObjectForKey:@"SLTTSCommandWord"];
+        [[NSFileManager defaultManager] removeItemAtPath:SLCommandWordFilePath() error:nil];
+    }
+    [d synchronize];
+    SLLog(@"SL-MOMO: 口令词已保存 -> %@ (file=%@)", w.length ? w : @"(默认 #tts)",
+          w.length ? @"ok" : @"cleared");
+}
+
 NSString *SLTTSCommandWord(void) {
-    NSString *w = [[NSUserDefaults standardUserDefaults] objectForKey:@"SLTTSCommandWord"];
+    NSString *w = [NSString stringWithContentsOfFile:SLCommandWordFilePath()
+                                            encoding:NSUTF8StringEncoding error:nil];
+    w = [w stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!w.length) w = [[NSUserDefaults standardUserDefaults] objectForKey:@"SLTTSCommandWord"];
     if (!w.length) w = @"#tts";
     return w;
 }
@@ -89,14 +120,18 @@ static NSString *SLCommandText(NSString *raw) {
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
     NSString *trim = [scan stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSString *word = SLTTSCommandWord();
-    if (trim.length < word.length + 1) return nil;
-    if (![[trim lowercaseString] hasPrefix:[word lowercaseString]]) return nil;
-    NSString *tail = [trim substringFromIndex:word.length];
-    tail = [tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    while (tail.length && ([tail hasPrefix:@":"] || [tail hasPrefix:@"："])) {
-        tail = [[tail substringFromIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSArray *words = ([word isEqualToString:@"#tts"] ? @[word] : @[word, @"#tts"]);
+    for (NSString *w in words) {
+        if (trim.length < w.length + 1) continue;
+        if (![[trim lowercaseString] hasPrefix:[w lowercaseString]]) continue;
+        NSString *tail = [trim substringFromIndex:w.length];
+        tail = [tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        while (tail.length && ([tail hasPrefix:@":"] || [tail hasPrefix:@"："])) {
+            tail = [[tail substringFromIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        if (tail.length) return tail;
     }
-    return tail.length ? tail : nil;
+    return nil;
 }
 
 // 按钮是不是「发送」：把自身和子视图里的文字都捞出来判一下，
@@ -353,13 +388,36 @@ static void SLBallHandleChange(NSNotification *note) {
     if (!raw.length) return;
 
     if ([obj isKindOfClass:[UIView class]]) sSLLastInputView = (UIView *)obj;
-    // 诊断：输入框里出现 # 就把原文打出来，口令到底有没有被看见，一眼可知
+    // v0.1.13 无条件诊断：每次文本变化都记一条（同名文本只记一次），
+    // 这样「通知到底有没有来」和「读到的原文是什么」两个问题一次就能看死。
     static NSString *sSLDbgLastText = nil;
-    if (([raw containsString:@"#"] || [raw containsString:@"＃"]) && ![raw isEqualToString:sSLDbgLastText]) {
+    if (raw.length <= 60 && ![raw isEqualToString:sSLDbgLastText]) {
         sSLDbgLastText = raw;
-        SLLog(@"SL-BALL: change cls=%@ text=%@", NSStringFromClass([obj class]), raw);
+        SLLog(@"CHG cls=%@ len=%lu text=%@ word=%@", NSStringFromClass([obj class]),
+              (unsigned long)raw.length, raw, SLTTSCommandWord());
     }
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
+
+    // 兼容 v0.1.7 的老姿势：文本以 # 结尾立刻合成（这条路径用户验证过是通的，
+    // 发送拦截要是失灵，至少还有它兜底）
+    if ([scan hasSuffix:@"#"]) {
+        NSString *body = [scan substringToIndex:scan.length - 1];
+        NSString *cmdEarly = SLCommandText(body);
+        if (cmdEarly.length) {
+            sSLBallBusy = YES;
+            @try {
+                if (!SLBallErase(obj, raw.length)) {
+                    if ([obj isKindOfClass:[UITextField class]]) ((UITextField *)obj).text = @"";
+                    else if ([obj isKindOfClass:[UITextView class]]) ((UITextView *)obj).text = @"";
+                }
+            } @finally {
+                sSLBallBusy = NO;
+            }
+            SLLog(@"SL-MOMO: 尾部#触发合成 text=%@", cmdEarly);
+            SLQuickTTSFromText(cmdEarly);
+            return;
+        }
+    }
     if (SLBallHandleListenToken(obj, raw, scan)) return;
     NSRange r = NSMakeRange(NSNotFound, 0);
     NSString *token = SLBallMatchToken(scan, &r);

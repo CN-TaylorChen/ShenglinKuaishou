@@ -660,10 +660,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         UITextField *tf = ac.textFields.firstObject;
         NSString *w = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-        if (w.length) [d setObject:w forKey:@"SLTTSCommandWord"];
-        else [d removeObjectForKey:@"SLTTSCommandWord"];
-        [d synchronize];
+        SLSetTTSCommandWord(w);   // 写文件 + defaults 双写（这个 App 的 defaults 存不住）
         SLLog(@"SETTINGS 合成口令 -> %@", w.length ? w : @"（默认 #tts）");
         [weakSelf.tableView reloadData];
     }]];

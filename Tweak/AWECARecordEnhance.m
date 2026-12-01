@@ -603,6 +603,7 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
 // 上传录音到 TOS 拿公网 URL → submit → 轮询 query → 删除对象，文本原样回调给 TTS 合成
 - (void)uploadThenRecognizeAtPath:(NSString *)path completion:(void(^)(NSString *text, NSString *error))completion {
     if (![AWECATOSUploader hasCredentials]) {
+        SLLog(@"ASR 中止：未配置 TOS（AK/SK/Bucket）");
         if (completion) completion(nil, @"未配置 TOS：请先在「识别」设置里填写 AK/SK/Bucket/区域，已保留原声");
         return;
     }
@@ -611,7 +612,10 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
     NSString *objectKey = [NSString stringWithFormat:@"aweca-asr/%@.%@", [[NSUUID UUID] UUIDString], ext];
 
     // 上传阶段的提示也归胶囊管（仍是「识别中」），这里不再弹 toast
+    SLLog(@"TOS 上传开始 %@ (%luB)", path.lastPathComponent,
+          (unsigned long)[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil].fileSize);
     [AWECATOSUploader uploadFileAtPath:path objectKey:objectKey completion:^(NSString *url, NSError *error) {
+        SLLog(@"TOS 上传结果 url=%d err=%@", url.length ? 1 : 0, error.localizedDescription ?: @"(nil)");
         if (!url.length) {
             NSString *msg = error.localizedDescription ?: @"上传失败";
             if (completion) completion(nil, [NSString stringWithFormat:@"%@，已保留原声", msg]);
@@ -662,6 +666,7 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
     [self postASRRequest:body url:kASRSubmitURL requestId:requestId includeSequence:YES
                completion:^(NSDictionary *json, NSString *statusCode, NSString *error) {
         (void)json;
+        SLLog(@"ASR submit status=%@ err=%@", statusCode ?: @"(nil)", error ?: @"(nil)");
         if (!error && (!statusCode.length || [statusCode isEqualToString:@"20000000"] || [statusCode isEqualToString:@"0"])) {
             if (completion) completion(nil); // 提交成功（响应体为空）
             return;
