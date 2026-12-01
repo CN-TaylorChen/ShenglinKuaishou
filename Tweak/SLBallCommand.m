@@ -120,7 +120,8 @@ static NSString *SLCommandText(NSString *raw) {
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
     NSString *trim = [scan stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSString *word = SLTTSCommandWord();
-    NSArray *words = ([word isEqualToString:@"#tts"] ? @[word] : @[word, @"#tts"]);
+    // v0.1.16：只认设置里那一个词。之前「自定义词 + #tts 双认」会让自定义失去意义
+    NSArray *words = @[word];
     for (NSString *w in words) {
         if (trim.length < w.length + 1) continue;
         if (![[trim lowercaseString] hasPrefix:[w lowercaseString]]) continue;

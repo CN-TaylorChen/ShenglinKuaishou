@@ -71,7 +71,7 @@ static UIImage *SLThinSliderThumb(void) {
 #define kSLEnabledKey @"SLEnhanceEnabled"
 // 与 control 的 Version 保持一致（0.5.0）。原来写死 1.0.0，设置页标题栏一直显示旧号。
 #ifndef SL_VERSION_STR
-#define SL_VERSION_STR @"0.1.11"   // 兜底：正常由 Makefile 用 control 的 PACKAGE_VERSION 传进来
+#define SL_VERSION_STR @"?"        // 兜底：Makefile 会从 control 传真实版本进来
 #endif
 #define SLVersion SL_VERSION_STR
 
@@ -180,7 +180,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectZero];
     NSString *verStr = SLVersion;
-    if (!verStr.length) verStr = @"0.1.11";   // PACKAGE_VERSION 没传进来时兜底
+    if (!verStr.length) verStr = @"?";       // 编译期没注入版本号时不要伪装成旧版本
     ver.text = [NSString stringWithFormat:@"v%@", verStr];
     ver.font = [UIFont systemFontOfSize:11];
     ver.textColor = [UIColor secondaryLabelColor];

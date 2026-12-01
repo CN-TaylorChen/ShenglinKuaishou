@@ -7,6 +7,7 @@
 #import "AWECAUtils.h"
 #import "AWECATOSUploader.h"
 #import "SLVoicePack.h"
+#import "SLAuditionPanel.h"
 #import "SLEntry.h"
 #import "SLLog.h"
 #import "SLKSAudioWriter.h"
@@ -252,7 +253,10 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
 
 - (BOOL)shouldRunForCommentRecording {
     if ([self hasArmedLocalAudio]) return NO;   // 本地直替换优先于识别合成
-    return self.enhanceEnabled && self.armed && [self hasVolcanoCredentials];
+    // v0.1.16：去掉 armed 条件。快手的「评论录音开始」钩子经常不命中，
+    // armed 一直是 0，导致评论区永远进不了流水线（日志里 CMT didFinish enh=1 之后什么都没发生）。
+    // 这个回调本身就是评论语音落盘，已经足够作为触发点。
+    return self.enhanceEnabled && [self hasVolcanoCredentials];
 }
 
 - (BOOL)shouldRunForPrivateRecording {
@@ -475,14 +479,28 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
     // v0.1.15：私聊这条录音的合成没赶上发送窗口 —— 把成品装进槽位，
     // 用户再按住说一句（任意长短）就会直接换成这条合成音发出去。
     if (ok && self.armOnFinish && self.armSourcePath.length) {
+        // v0.1.16：不再自动装填。自动装填 = 这条原声照发 + 下一条又发一遍合成，
+        // 用户看到的是「同时发了两条」。改成弹试听：想用就点「用这条」（装填给下一条），
+        // 不想用就当这条是原声，绝不会凭空多发一条。
         NSString *armedFrom = self.armSourcePath;
         self.armOnFinish = NO;
         self.armSourcePath = nil;
         double dur = [AWECAUtils audioDurationAtPath:path];
-        BOOL armed = (dur > 0.2) ? SLTTSPageArm(path, dur, nil, self.lastASRText ?: @"") : NO;
-        SLLog(@"IM 合成完成，装填给下一条 armed=%d dur=%.2f src=%@",
-              armed, dur, armedFrom.lastPathComponent);
-        if (armed) [AWECAUtils showToast:@"合成好了一条，按住说话再发一句就是这条音色" duration:2.0];
+        SLLog(@"IM 合成完成，弹试听（不自动装填）dur=%.2f src=%@", dur, armedFrom.lastPathComponent);
+        if (dur > 0.2) {
+            NSString *txt = self.lastASRText ?: @"";
+            NSString *audioPath = path;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [SLAuditionPanel presentWithAudioPath:audioPath duration:dur text:txt
+                                                 onUse:^{
+                    BOOL armed = SLTTSPageArm(audioPath, dur, nil, txt);
+                    SLLog(@"IM 试听采用，装填给下一条 armed=%d", armed);
+                    if (armed) [AWECAUtils showToast:@"按住说话再发一句，就是这条音色" duration:2.0];
+                }
+                                              onCancel:^{ SLLog(@"IM 试听取消，这条保持原声"); }
+                                               onRetry:^{}];
+            });
+        }
     } else if (!ok && self.armOnFinish) {
         self.armOnFinish = NO;
         self.armSourcePath = nil;
