@@ -72,3 +72,5 @@ make            # 产物 ShenglinKuaishou.dylib
 - v0.1.2：音频就地替换（inode）、浮窗稳定性、API 配置镜像
 - v0.1.1：去掉 5 分钟装填过期
 - v0.1.0：单击球直接进设置
+
+<!-- build retrigger 20261201T074922 -->
