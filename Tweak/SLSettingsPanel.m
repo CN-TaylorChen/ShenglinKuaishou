@@ -276,8 +276,8 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
     (void)tv;
-    // 音色与合成：评论开关 + 私聊开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 语音包
-    if (section == 0) return 10;   // v0.1.18：删掉「文本转语音」（与口令重复，失败会回填文字）
+    // 音色与合成：评论开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 语音包
+    if (section == 0) return 9;    // v0.1.20：私聊录音转语音整个删掉，开关也撤掉
     if (section == 1) return 1;   // 主页外观：主页伪装
     if (section == 2) return 3;   // 其它：悬浮球图标 + API 凭证 + 运行日志
     return 0;
@@ -363,23 +363,11 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             cell.accessoryView = sw;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (ip.row == 1) {
-            // 私聊：关掉就发自己的原声（gate 直接放行，不跑识别合成）
-            cell.textLabel.text = @"私聊录音转音色";
-            UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
-            NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-            BOOL def = [d objectForKey:kAWECAPrivateEnhanceEnabled]
-                ? [d boolForKey:kAWECAPrivateEnhanceEnabled]
-                : ([d objectForKey:kSLEnabledKey] ? [d boolForKey:kSLEnabledKey] : YES);
-            sw.on = def;
-            [sw addTarget:self action:@selector(sl_privatePowerChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (ip.row == 2) {
             // v0.1.15：口令从「其它」组底部提到这里，和录音开关放一起，一眼能找到
             cell.textLabel.text = @"合成口令";
             cell.detailTextLabel.text = SLTTSCommandWord();
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row == 3) {
+        } else if (ip.row == 2) {
             cell.textLabel.text = @"合成引擎";
             UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"火山引擎", @"Fish Audio"]];
             seg.frame = CGRectMake(0, 0, 186, 30);
@@ -387,21 +375,21 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             [seg addTarget:self action:@selector(sl_engineChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (ip.row == 4) {
+        } else if (ip.row == 3) {
             NSString *voice = mgr.fishEngine
                 ? (mgr.fishVoiceName.length ? mgr.fishVoiceName : @"未选择，点这里添加")
                 : (mgr.voiceName.length ? mgr.voiceName : @"未选择");
             cell.textLabel.text = @"音色";
             cell.detailTextLabel.text = voice;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row == 5) {
+        } else if (ip.row == 4) {
             cell.textLabel.text = @"情绪";
             cell.detailTextLabel.text = mgr.fishEmotionSel.count
                 ? [NSString stringWithFormat:@"已选 %lu 个", (unsigned long)mgr.fishEmotionSel.count]
                 : @"未启用";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row >= 6 && ip.row <= 8) {
-            NSInteger kind = ip.row - 6;                 // 6 语速 · 7 音量 · 8 音调
+        } else if (ip.row >= 5 && ip.row <= 7) {
+            NSInteger kind = ip.row - 5;                 // 5 语速 · 6 音量 · 7 音调
             cell.textLabel.text = SLRatioTitle(kind);
             if (kind == SLRatioKindPitch && mgr.fishEngine) {
                 // FishAudio 的 prosody 只有 speed/volume，没有音高；置灰而不是给个滑不动的假滑块
@@ -412,7 +400,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             } else {
                 cell.accessoryView = [self sl_ratioAccessory:kind];
             }
-        } else if (ip.row == 9) {
+        } else if (ip.row == 8) {
             cell.textLabel.text = @"语音包";
             if (![SLVoicePack isOneShotPending]) {
                 cell.detailTextLabel.text = @"原声";
@@ -474,24 +462,24 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 
     // 2 段结构 —— 音色与合成（含音频来源）/ 其它
     if (ip.section == 0) {                                  // 音色与合成
-        if (ip.row == 2) {                                  // 合成口令
+        if (ip.row == 1) {                                  // 合成口令
             [self sl_editCommandWord];
             return;
         }
-        if (ip.row == 4) {                                  // 音色
+        if (ip.row == 3) {                                  // 音色
             AWECATTSVoiceListController *vc = [[AWECATTSVoiceListController alloc] init];
             vc.fishMode = [AWECATTSManager shared].fishEngine;   // 跟着引擎走，否则只能看到火山音色
             [self.navigationController pushViewController:vc animated:YES];
             return;
         }
-        if (ip.row == 5) {                                  // 情绪
+        if (ip.row == 4) {                                  // 情绪
             AWECATTSVoiceListController *vc = [[AWECATTSVoiceListController alloc] init];
             vc.emotionMode = YES;
             [self.navigationController pushViewController:vc animated:YES];
             return;
         }
-        if (ip.row >= 6 && ip.row <= 8) {                        // 语速 / 音量 / 音调
-            NSInteger kind = ip.row - 6;
+        if (ip.row >= 5 && ip.row <= 7) {                        // 语速 / 音量 / 音调
+            NSInteger kind = ip.row - 5;
             if (kind == SLRatioKindPitch && [AWECATTSManager shared].fishEngine) {
                 [AWECAUtils showToast:@"FishAudio 没有音调参数，切回火山引擎可用" duration:2.0];
                 return;
@@ -499,11 +487,11 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             [self sl_editRatio:kind];
             return;
         }
-        if (ip.row == 9) {                                  // 语音包
+        if (ip.row == 8) {                                  // 语音包
             [self.navigationController pushViewController:[[SLVoicePackController alloc] init] animated:YES];
             return;
         }
-        return;                                                  // 0/1 是两个开关，2 是分段控件
+        return;                                                  // 0 是开关，1 口令，2 是分段控件
     }
 
     if (ip.section == 1) {                                  // 主页外观
@@ -554,7 +542,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         tf.keyboardType = UIKeyboardTypeDecimalPad;
     }];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
+    weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *t = [ac.textFields.firstObject.text stringByReplacingOccurrencesOfString:@"x" withString:@""];
         float v = t.floatValue;
@@ -676,7 +664,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];
-    __weak typeof(self) weakSelf = self;
+    weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         UITextField *tf = ac.textFields.firstObject;
@@ -695,14 +683,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     [AWECAUtils showToast:sw.on ? @"评论语音已转成音色" : @"评论发自己的原声" duration:1.5];
 }
 
-// 私聊开关：写 UserDefaults + 同步到单例，关掉后 gate 直接放行原声。
-// 单例是 dispatch_once 缓存的，只写 plist 不会更新内存里的值 —— 必须显式 set。
-- (void)sl_privatePowerChanged:(UISwitch *)sw {
-    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:kAWECAPrivateEnhanceEnabled];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [AWECARecordEnhance shared].privateEnhanceEnabled = sw.on;
-    [AWECAUtils showToast:sw.on ? @"私聊语音已转成音色" : @"私聊发自己的原声" duration:1.5];
-}
+// v0.1.20：私聊录音转语音（自动 ASR+TTS）整个功能删掉，这条回调不再挂任何开关，留空壳避免旧引用报错。
 
 // v0.6.0：闪图两项。钩子在启动时就装好了，这里只改开关值 —— 立刻生效，不用重开抖音。
 // v0.6.1：设置页入口先撤掉（钩子没人调用，UI 放着是误导），方法留着，定到真入口再接回。

@@ -53,8 +53,6 @@ static NSString *AWECAASRCodeHint(NSString *code) {
 
 @interface AWECARecordEnhance ()
 @property (nonatomic, assign) BOOL armed;
-@property (nonatomic, assign) BOOL privateArmed;   // 私聊录音进行中标记（与评论区 armed 相互独立）
-@property (nonatomic, assign, readwrite) BOOL privateAborted; // 私聊本次录音已取消：在飞流水线结束后不得补发消息
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, copy) NSString *inFlightPath;
 @property (nonatomic, copy) NSString *inFlightStamp;    // 流水线启动时目标文件的指纹，防止覆盖已被改动的文件
@@ -67,13 +65,9 @@ static NSString *AWECAASRCodeHint(NSString *code) {
 @property (nonatomic, assign) BOOL finishedOnce;
 @property (nonatomic, assign) NSUInteger pipelineEpoch;
 @property (nonatomic, assign) BOOL cancelledTake; // 取消后待消费的残留标记，供钩子识别取消的 DidFinishRecording
-// 私聊快照隔离：源路径(抖音复用的活文件) -> 副本路径(插件私有副本)
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *snapMap;
-// 当前在飞流水线对应的源路径（取消精确作废用：只有取消的是"这一条"才作废流水线）
-@property (nonatomic, copy) NSString *inFlightSourcePath;
-@property (nonatomic, copy) NSString *lastASRText;   // 供「装填给下一条」时做文案
-// 已被用户取消、尚未等到结果的排队 waiter 的流水线路径（按路径精确取消，不再用全局 abort 串台）
-@property (nonatomic, strong) NSMutableSet<NSString *> *abortedWaiterPaths;
+@property (nonatomic, copy) NSString *lastASRText;
+@property (nonatomic, copy) NSString *inFlightSourcePath;         // 在飞流水线对应的源路径（取消精确作废用）
+@property (nonatomic, strong) NSMutableSet<NSString *> *abortedWaiterPaths;   // 被取消的排队 waiter
 @end
 
 @implementation AWECARecordEnhance
@@ -84,36 +78,21 @@ static NSString *AWECAASRCodeHint(NSString *code) {
     dispatch_once(&once, ^{
         inst = [[AWECARecordEnhance alloc] init];
         inst.waiters = [NSMutableArray array];
-        inst.snapMap = [NSMutableDictionary dictionary];
         inst.abortedWaiterPaths = [NSMutableSet set];
         inst->_enhanceEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kAWECAEnhanceEnabled];
-        // 私聊开关默认跟随评论区（未设置过时取评论区值）
-        if ([[NSUserDefaults standardUserDefaults] objectForKey:kAWECAPrivateEnhanceEnabled] == nil) {
-            inst->_privateEnhanceEnabled = inst->_enhanceEnabled;
-        } else {
-            inst->_privateEnhanceEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kAWECAPrivateEnhanceEnabled];
-        }
     });
     return inst;
 }
 
 + (BOOL)shouldShowStatusDot {
     AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
-    return [AWECAAudioReplacer shared].enabled || enhance.enhanceEnabled || enhance.privateEnhanceEnabled;
+    return [AWECAAudioReplacer shared].enabled || enhance.enhanceEnabled;
 }
 
 - (void)setEnhanceEnabled:(BOOL)enhanceEnabled {
     if (_enhanceEnabled == enhanceEnabled) return;
     _enhanceEnabled = enhanceEnabled;
     [[NSUserDefaults standardUserDefaults] setBool:enhanceEnabled forKey:kAWECAEnhanceEnabled];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [AWECARecordEnhance refreshStatusDots];
-}
-
-- (void)setPrivateEnhanceEnabled:(BOOL)privateEnhanceEnabled {
-    if (_privateEnhanceEnabled == privateEnhanceEnabled) return;
-    _privateEnhanceEnabled = privateEnhanceEnabled;
-    [[NSUserDefaults standardUserDefaults] setBool:privateEnhanceEnabled forKey:kAWECAPrivateEnhanceEnabled];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [AWECARecordEnhance refreshStatusDots];
 }
@@ -151,59 +130,6 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
 }
 
 // 私聊场景：armed 独立于评论区，取消作废逻辑完全复用（评论区与私聊 UI 互斥，同一时刻只会有一个在录音）
-- (void)markPrivateTakeStarted {
-    // 连续录音卡 0 秒的根因：抖音私聊复用同一个落盘路径，而 snapMap 以源路径为 key、
-    // 从头到尾没作废过。上一遍的 源->快照 映射 + 结果缓存留着，新一遍按下时：
-    //   privateBeginForSourcePath 拿到旧快照 -> 命中 lastEnhancedStamp 缓存 -> 不起新流水线；
-    //   发送重放时 snapshotPathForSourcePath 又拿到旧快照 -> 发出上一条音频 / 时长显示 0 秒。
-    // 新的一遍开始就把旧映射和结果缓存整体作废（此刻本遍快照还没建，清了不会打断在飞流水线）。
-    [self.snapMap removeAllObjects];
-    [self.abortedWaiterPaths removeAllObjects];
-    if (!self.busy) self.inFlightSourcePath = nil;
-    self.lastEnhancedPath = nil;
-    self.lastEnhancedStamp = nil;
-    self.lastFailedPath = nil;
-    self.lastFailedStamp = nil;
-
-    self.privateArmed = YES;
-    self.privateRecordPath = nil;
-    self.privateSkipOnce = NO;
-    self.privateAborted = NO;
-}
-
-- (void)markPrivateTakeCancelled {
-    self.privateArmed = NO;
-    NSString *cancelledPath = self.privateRecordPath;
-    self.privateRecordPath = nil;
-    // 先置取消标记再作废流水线：作废会同步 flush waiter（gate 回调），回调里凭此标记拒绝补发消息，
-    // 避免「取消过程中同步发消息」把抖音录音 UI 状态弄乱（表现为必须重进会话才能再录音）
-    self.privateAborted = YES;
-    // v1.4.6 精确作废：只有取消的正是「在飞流水线对应的那一条」才作废。
-    // 旧做法无条件 invalidatePipeline：下一条录音的按下/取消会误杀上一条还在跑的流水线
-    // （其 gate 回调被"已取消"拒绝 -> 上一条消息被静默丢弃），也会把 privateAborted 串给新任务
-    if (cancelledPath.length && self.inFlightSourcePath.length &&
-        [self.inFlightSourcePath isEqualToString:cancelledPath]) {
-        [self invalidatePipeline:@"已取消，保留原声"];
-    } else if (cancelledPath.length) {
-        // 排队中的那条被取消：标记其快照路径，flush 时以"已取消"唤醒（不重放、不误伤别条）
-        NSString *snap = self.snapMap[cancelledPath];
-        if (snap.length) {
-            for (NSDictionary *entry in self.waiters) {
-                if ([entry[@"path"] isEqualToString:snap]) {
-                    [self.abortedWaiterPaths addObject:snap];
-                    break;
-                }
-            }
-        }
-    }
-    // 快照映射定期修剪：只留最近 8 条，防止长时间聊天内存缓慢增长
-    while (self.snapMap.count > 8) {
-        NSString *first = self.snapMap.allKeys.firstObject;
-        [self.snapMap removeObjectForKey:first];
-    }
-}
-
-// 作废当前流水线：epoch++ 使所有迟到回调被防护挡下（不 install、不写缓存、不假 toast）
 - (void)invalidatePipeline:(NSString *)message {
     if (!self.busy) return;
     self.pipelineEpoch += 1;
@@ -259,32 +185,6 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
     return self.enhanceEnabled && [self hasVolcanoCredentials];
 }
 
-- (BOOL)shouldRunForPrivateRecording {
-    if ([self hasArmedLocalAudio]) return NO;   // 同上：装了本地音频就不合成
-    BOOL ok = self.privateEnhanceEnabled && self.privateArmed && self.privateRecordPath.length && [self hasVolcanoCredentials];
-    NSLog(@"AWECA-IM: shouldRun enabled=%d armed=%d pathLen=%lu cred=%d -> %d",
-          self.privateEnhanceEnabled, self.privateArmed,
-          (unsigned long)self.privateRecordPath.length, [self hasVolcanoCredentials], ok);
-    return ok;
-}
-
-// 私聊发送时机：跑完整流水线（TOS上传→ASR→TTS→替换），完成后回调才有结果可发
-- (void)runPrivateEnhanceAtPath:(NSString *)path
-                     completion:(void(^)(BOOL ok, NSString *message))completion {
-    [self waitForEnhancedPath:path completion:completion];
-}
-
-- (BOOL)isEnhancingPath:(NSString *)path {
-    if (!self.busy || !path.length) return NO;
-    return [self.inFlightPath isEqualToString:path];
-}
-
-- (void)resetPrivateTake {
-    self.privateArmed = NO;
-    self.privateRecordPath = nil;
-    self.privateSkipOnce = NO; // 防御性：任何收尾都不得让 skip 卡在 YES（否则下一条消息被误放行为原声）
-}
-
 - (BOOL)shouldSkipStickyReplaceForPath:(NSString *)path {
     if (self.busy) return YES;
     // 装了本地音频就必须放行直替换：下面那条「enhanceEnabled && armed」是给
@@ -300,91 +200,7 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
     [self waitForEnhancedPath:path completion:nil];
 }
 
-#pragma mark - 私聊快照隔离（v1.4.6）
-
-+ (BOOL)isPluginOwnedPath:(NSString *)path {
-    return path.length > 0 && [path containsString:@"/aweca_im/"];
-}
-
-// 把源文件复制成插件私有副本（保留扩展名；副本彼此唯一，永不复用）
-- (NSString *)aweca_makeSnapshotOfSourcePath:(NSString *)src {
-    if (!src.length) return nil;
-    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:src error:nil];
-    if (!attr || attr.fileSize == 0) return nil;   // 源文件不存在/为空（取消残留）——不建快照
-    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"aweca_im"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    static dispatch_once_t onceToken;
-    static NSString *bootTag;
-    dispatch_once(&onceToken, ^{ bootTag = [NSString stringWithFormat:@"%d", arc4random()]; });
-    NSString *snap = [dir stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"snap_%@_%u%@",
-         bootTag, arc4random(), src.pathExtension.length ? [@"." stringByAppendingString:src.pathExtension] : @""]];
-    NSError *err = nil;
-    if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:snap error:&err]) {
-        NSLog(@"AWECA-IM: snapshot copy failed %@ -> %@ err=%@", src, snap, err);
-        return nil;
-    }
-    NSLog(@"AWECA-IM: snapshot %@ -> %@", src, snap);
-    return snap;
-}
-
-// 源路径 -> 快照路径（已有映射则复用，流水线已在副本上跑；否则补一份快照）
-- (NSString *)aweca_snapshotForSourcePath:(NSString *)src {
-    if (![AWECARecordEnhance isPluginOwnedPath:src]) {
-        NSString *existing = self.snapMap[src];
-        if (existing.length) return existing;
-        NSString *snap = [self aweca_makeSnapshotOfSourcePath:src];
-        if (snap.length) self.snapMap[src] = snap;
-        return snap;
-    }
-    return src;   // 本来就是插件自有副本（Format 架构落盘的临时文件），直接用
-}
-
-- (void)privateBeginForSourcePath:(NSString *)sourcePath {
-    if (!sourcePath.length) return;
-    NSString *snap = [self aweca_snapshotForSourcePath:sourcePath];
-    if (!snap.length) return;
-    if (!self.busy) self.inFlightSourcePath = sourcePath;
-    [self waitForEnhancedPath:snap completion:nil];
-}
-
-- (void)privateWaitForSourcePath:(NSString *)sourcePath
-                      completion:(void(^)(BOOL ok, NSString *message))completion {
-    if (!sourcePath.length) {
-        if (completion) completion(NO, nil);
-        return;
-    }
-    NSString *snap = [self aweca_snapshotForSourcePath:sourcePath];
-    if (!snap.length) {
-        // 快照失败 = 源文件已不在（取消残留/被清掉）：不跑流水线、不重放
-        if (completion) completion(NO, @"录音文件不存在，已取消发送");
-        return;
-    }
-    if (!self.busy) self.inFlightSourcePath = sourcePath;
-    [self waitForEnhancedPath:snap completion:completion];
-}
-
-- (NSString *)snapshotPathForSourcePath:(NSString *)sourcePath {
-    if ([AWECARecordEnhance isPluginOwnedPath:sourcePath]) return sourcePath;
-    return self.snapMap[sourcePath];
-}
-
-// 闸门放行（这一发要发原声 / 直接换文件）时，把「提前起跑」的那条流水线收掉。
-// 背景：AWECAPrivateNotePath 为了省掉用户在确认面板上干等的几十秒，录音一落盘就起跑
-// 识别+合成。可一旦闸门最终决定不转换（装填了语音包 / 只有脏槽 / 没凭证），这条流水线
-// 就是纯投机：它会继续占着胶囊显示「合成中」，结束后还会弹「已转换为所选音色」，
-// 而真正发出去的其实是原声 —— 用户看到的就是「球一直在合成，原声已经发了」。
-- (void)abortSpeculativePipelineForSourcePath:(NSString *)sourcePath {
-    if (!sourcePath.length || !self.busy) return;
-    if (![self.inFlightSourcePath isEqualToString:sourcePath]) return;
-    // 有 waiter 说明这一发确实在等结果（正常拦截链路），绝不能杀
-    if (self.waiters.count > 0) return;
-    SLLog(@"abort speculative pipeline src=%@", sourcePath.lastPathComponent);
-    [self invalidatePipeline:@"已取消，保留原声"];
-    // 不弹 toast：用户没做错什么，只是这一发走了捷径
-    SLFloatTTSAbort(nil);
-}
+#pragma mark - 流水线等待
 
 - (void)waitForEnhancedPath:(NSString *)path
                  completion:(void(^)(BOOL ok, NSString *message))completion {
@@ -476,35 +292,7 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
             self.lastEnhancedStamp = nil;
         }
     }
-    // v0.1.15：私聊这条录音的合成没赶上发送窗口 —— 把成品装进槽位，
-    // 用户再按住说一句（任意长短）就会直接换成这条合成音发出去。
-    if (ok && self.armOnFinish && self.armSourcePath.length) {
-        // v0.1.16：不再自动装填。自动装填 = 这条原声照发 + 下一条又发一遍合成，
-        // 用户看到的是「同时发了两条」。改成弹试听：想用就点「用这条」（装填给下一条），
-        // 不想用就当这条是原声，绝不会凭空多发一条。
-        NSString *armedFrom = self.armSourcePath;
-        self.armOnFinish = NO;
-        self.armSourcePath = nil;
-        double dur = [AWECAUtils audioDurationAtPath:path];
-        SLLog(@"IM 合成完成，弹试听（不自动装填）dur=%.2f src=%@", dur, armedFrom.lastPathComponent);
-        if (dur > 0.2) {
-            NSString *txt = self.lastASRText ?: @"";
-            NSString *audioPath = path;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [SLAuditionPanel presentWithAudioPath:audioPath duration:dur text:txt
-                                                 onUse:^{
-                    BOOL armed = SLTTSPageArm(audioPath, dur, nil, txt);
-                    SLLog(@"IM 试听采用，装填给下一条 armed=%d", armed);
-                    if (armed) [AWECAUtils showToast:@"按住说话再发一句，就是这条音色" duration:2.0];
-                }
-                                              onCancel:^{ SLLog(@"IM 试听取消，这条保持原声"); }
-                                               onRetry:^{}];
-            });
-        }
-    } else if (!ok && self.armOnFinish) {
-        self.armOnFinish = NO;
-        self.armSourcePath = nil;
-    }
+    // v0.1.20：私聊录音转语音已删除，不再有「合成没赶上发送 → 装填给下一条」这套兜底。
 
     [self flushWaitersOk:ok path:path message:msg];
 
@@ -582,41 +370,6 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
             }];
         }];
     }];
-}
-
-#pragma mark - 私聊 ASR 结果回写真实文件（v0.1.14）
-
-// 这条源路径的增强流水线是否「在飞」或「已有成品」——didStop 时据此决定要不要等
-- (BOOL)isEnhancingSourcePath:(NSString *)sourcePath {
-    if (!sourcePath.length) return NO;
-    NSString *snap = self.snapMap[sourcePath];
-    if (!snap.length) return NO;
-    if (self.busy && [self.inFlightPath isEqualToString:snap]) return YES;
-    if ([self.lastEnhancedPath isEqualToString:snap]) return YES;
-    return NO;
-}
-
-// 等该源路径的流水线收尾（最多 seconds 秒），成功就把成品就地写回源文件。
-// 主线程上必须「泵」runloop：流水线的完成回调都在主队列，直接 sleep 会把自己锁死。
-- (BOOL)applyFinishedEnhancementToSourcePath:(NSString *)sourcePath
-                                    duration:(double *)outDuration {
-    if (!sourcePath.length) return NO;
-    NSString *snap = self.snapMap[sourcePath];
-    if (!snap.length) return NO;
-    if (![self.lastEnhancedPath isEqualToString:snap]) {
-        // 还没合成完：不等待，直接把这条交给「装填给下一条」兜底
-        return NO;
-    }
-    double dur = 0;
-    NSUInteger len = 0;
-    BOOL ok = [SLKSAudioWriter writeAudioFile:snap toPath:sourcePath duration:&dur bytes:&len];
-    if (ok) {
-        if (outDuration) *outDuration = dur;
-        SLLog(@"IM 回写 ok len=%lu dur=%.2f target=%@", (unsigned long)len, dur, sourcePath.lastPathComponent);
-    } else {
-        SLLog(@"IM 回写失败 target=%@", sourcePath.lastPathComponent);
-    }
-    return ok;
 }
 
 #pragma mark - 语音识别

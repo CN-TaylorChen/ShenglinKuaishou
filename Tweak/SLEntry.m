@@ -3900,8 +3900,8 @@ void SLStartEntryWatcher(void) {
 #pragma mark - v0.1.19 三球长按扇（姿态照搬 ShenglinVcam）
 
 #define kSLFanBall    44.0
-#define kSLFanRadius  96.0
-#define kSLFanSpread  24.0
+#define kSLFanRadius  92.0
+#define kSLFanSpread  36.0   // 跟原版一样每球 36°，三球共 72°，弦长 56.8 > 44 所以不重叠
 #define kSLFanDwell   0.60   // 停在球上多久算「二级动作」
 
 static UIColor *SLFanAccent(void) {
@@ -3922,12 +3922,12 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     BOOL _dwelled;
     NSInteger _picked;
     NSTimer *_tick;
-    UIView *_plate;
     NSMutableArray<UIView *> *_balls;
-    NSMutableArray<UILabel *> *_titles;
-    NSMutableArray<UILabel *> *_details;
+    NSMutableArray<UIView *> *_tints;
     NSMutableArray<CAShapeLayer *> *_rings;
+    NSMutableArray<CAShapeLayer *> *_glows;
     NSMutableArray<CAShapeLayer *> *_arcs;
+    NSMutableArray<UIView *> *_labels;
 }
 
 - (instancetype)initWithHostSize:(CGSize)hostSize ballCenter:(CGPoint)center {
@@ -3952,122 +3952,165 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     else base = 270;
 
     AWECATTSManager *mgr = [AWECATTSManager shared];
-    NSString *engineDetail = mgr.fishEngine ? @"Fish" : @"火山";
+    NSString *engineDetail = mgr.fishEngine ? @"Fish Audio" : @"火山引擎";
     NSString *packDetail = @"未装";
     if ([SLVoicePack isOneShotPending]) {
         if ([SLVoicePack armedSource] == SLArmedSourceAI) packDetail = @"AI 语音";
         else {
-            NSDictionary *p = [SLVoicePack activePack];
-            if (p) {
-                packDetail = p[@"name"] ?: @"已装";
-                if (packDetail.length > 5) packDetail = [[packDetail substringToIndex:5] stringByAppendingString:@"…"];
+            NSDictionary *pk = [SLVoicePack activePack];
+            if (pk) {
+                packDetail = pk[@"name"] ?: @"已装";
+                if (packDetail.length > 6) packDetail = [[packDetail substringToIndex:6] stringByAppendingString:@"…"];
             }
         }
     }
     NSArray *titleTexts = @[@"引擎", @"语音包", @"设置"];
-    NSArray *detailTexts = @[engineDetail, packDetail, @""];
+    NSArray *detailTexts = @[engineDetail, packDetail, @"打开设置"];
     NSArray *symbols = @[@"waveform", @"person.wave.2.fill", @"gearshape.fill"];
 
     _balls = [NSMutableArray array];
-    _titles = [NSMutableArray array];
-    _details = [NSMutableArray array];
+    _tints = [NSMutableArray array];
     _rings = [NSMutableArray array];
+    _glows = [NSMutableArray array];
     _arcs = [NSMutableArray array];
+    _labels = [NSMutableArray array];
+
+    UIColor *hairColor = [[UIColor whiteColor] colorWithAlphaComponent:0.62];
 
     for (NSInteger i = 0; i < 3; i++) {
         CGFloat deg = base + (i - 1) * kSLFanSpread;
         CGFloat rad = deg * (CGFloat)M_PI / 180.0;
         CGPoint c = CGPointMake(center.x + kSLFanRadius * cos(rad),
                                 center.y + kSLFanRadius * sin(rad));
-        c.x = MIN(MAX(c.x, kSLFanBall / 2 + 6), hostSize.width - kSLFanBall / 2 - 6);
-        c.y = MIN(MAX(c.y, kSLFanBall / 2 + 30), hostSize.height - kSLFanBall / 2 - 34);
+        c.x = MIN(MAX(c.x, kSLFanBall / 2 + 8), hostSize.width - kSLFanBall / 2 - 8);
+        c.y = MIN(MAX(c.y, kSLFanBall / 2 + 8), hostSize.height - kSLFanBall / 2 - 46);
 
+        // 球体：毛玻璃（跟主球同一套材质）+ 白色细高光 + 投影，浅色聊天背景上也看得见
         UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(c.x - kSLFanBall / 2, c.y - kSLFanBall / 2, kSLFanBall, kSLFanBall)];
-        ball.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
-        ball.layer.cornerRadius = kSLFanBall / 2;
-        ball.layer.cornerCurve = kCACornerCurveCircular;
-        ball.layer.borderWidth = 1.0;
-        ball.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
+        ball.backgroundColor = [UIColor clearColor];
         ball.layer.shadowColor = [UIColor blackColor].CGColor;
-        ball.layer.shadowOpacity = 0.25;
-        ball.layer.shadowRadius = 8;
+        ball.layer.shadowOpacity = 0.18;
+        ball.layer.shadowRadius = 9.0;
         ball.layer.shadowOffset = CGSizeMake(0, 3);
+        ball.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:ball.bounds].CGPath;
         ball.userInteractionEnabled = NO;
 
-        UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 22, 22)];
-        icon.center = CGPointMake(kSLFanBall / 2, kSLFanBall / 2);
-        icon.image = SLFanSymbol(symbols[i], 17);
-        icon.tintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.96];
-        icon.contentMode = UIViewContentModeScaleAspectFit;
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+        blur.frame = ball.bounds;
+        blur.layer.cornerRadius = kSLFanBall / 2;
+        blur.layer.cornerCurve = kCACornerCurveContinuous;
+        blur.clipsToBounds = YES;
+        blur.userInteractionEnabled = NO;
+        [ball addSubview:blur];
+
+        // 选中时的青色底，跟着 hover 淡入
+        UIView *tint = [[UIView alloc] initWithFrame:ball.bounds];
+        tint.backgroundColor = SLFanAccent();
+        tint.layer.cornerRadius = kSLFanBall / 2;
+        tint.layer.cornerCurve = kCACornerCurveContinuous;
+        tint.alpha = 0.0;
+        tint.userInteractionEnabled = NO;
+        [ball addSubview:tint];
+
+        UIImageView *icon = [[UIImageView alloc] initWithFrame:ball.bounds];
+        icon.image = SLFanSymbol(symbols[i], 19);
+        icon.tintColor = [UIColor labelColor];
+        icon.contentMode = UIViewContentModeCenter;
+        icon.userInteractionEnabled = NO;
         [ball addSubview:icon];
 
-        // 高亮环
-        CAShapeLayer *ring = [CAShapeLayer layer];
-        ring.frame = ball.bounds;
-        ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(ball.bounds, -1, -1)].CGPath;
-        ring.strokeColor = SLFanAccent().CGColor;
-        ring.fillColor = [UIColor clearColor].CGColor;
-        ring.lineWidth = 1.6;
-        ring.opacity = 0.0;
-        [ball.layer addSublayer:ring];
-        // 停留进度弧
+        UIBezierPath *outline = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(ball.bounds, 0.4, 0.4)
+                                                         cornerRadius:kSLFanBall / 2 - 0.4];
+        CAShapeLayer *hair = [CAShapeLayer layer];
+        hair.frame = ball.bounds;
+        hair.path = outline.CGPath;
+        hair.fillColor = [UIColor clearColor].CGColor;
+        hair.strokeColor = hairColor.CGColor;
+        hair.lineWidth = 0.8;
+        [ball.layer addSublayer:hair];
+
+        // 选中光晕（画在球外一圈）
+        CAShapeLayer *glow = [CAShapeLayer layer];
+        glow.frame = ball.bounds;
+        glow.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(ball.bounds, -4.0, -4.0)
+                                               cornerRadius:kSLFanBall / 2 + 4.0].CGPath;
+        glow.fillColor = [UIColor clearColor].CGColor;
+        glow.lineWidth = 2.0;
+        glow.strokeColor = SLFanAccent().CGColor;
+        glow.opacity = 0.0;
+        [ball.layer addSublayer:glow];
+
+        // 停留进度环
         CAShapeLayer *arc = [CAShapeLayer layer];
         arc.frame = ball.bounds;
         arc.path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kSLFanBall / 2, kSLFanBall / 2)
-                                                  radius:kSLFanBall / 2 + 3.5
-                                              startAngle:-M_PI / 2
-                                                endAngle:M_PI * 1.5
+                                                  radius:kSLFanBall / 2 + 2.0
+                                              startAngle:-M_PI_2
+                                                endAngle:M_PI_2 * 3.0
                                                clockwise:YES].CGPath;
+        arc.fillColor = nil;
         arc.strokeColor = SLFanAccent().CGColor;
-        arc.fillColor = [UIColor clearColor].CGColor;
-        arc.lineWidth = 2.0;
+        arc.lineWidth = 2.5;
+        arc.lineCap = kCALineCapRound;
         arc.strokeEnd = 0.0;
         arc.opacity = 0.0;
         [ball.layer addSublayer:arc];
 
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(c.x - 40, CGRectGetMaxY(ball.frame) + 3, 80, 12)];
-        title.text = titleTexts[i];
-        title.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
-        title.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.92];
-        title.textAlignment = NSTextAlignmentCenter;
-        title.userInteractionEnabled = NO;
+        // 文字标签：底下垫一块毛玻璃，浅色背景上不会糊成一片
+        UIVisualEffectView *plate = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+        plate.frame = CGRectMake(c.x - 40, CGRectGetMaxY(ball.frame) + 3, 80, 28);
+        plate.layer.cornerRadius = 10;
+        plate.layer.cornerCurve = kCACornerCurveContinuous;
+        plate.clipsToBounds = YES;
+        plate.userInteractionEnabled = NO;
 
-        UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(c.x - 44, CGRectGetMaxY(title.frame) - 1, 88, 11)];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 2, 80, 12)];
+        title.text = titleTexts[i];
+        title.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+        title.textColor = [UIColor labelColor];
+        title.textAlignment = NSTextAlignmentCenter;
+        [plate.contentView addSubview:title];
+
+        UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(0, 13, 80, 11)];
         detail.text = detailTexts[i];
         detail.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightRegular];
-        detail.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.62];
+        detail.textColor = [[UIColor labelColor] colorWithAlphaComponent:0.62];
         detail.textAlignment = NSTextAlignmentCenter;
-        detail.userInteractionEnabled = NO;
+        [plate.contentView addSubview:detail];
 
+        [self addSubview:plate];
         [self addSubview:ball];
-        [self addSubview:title];
-        [self addSubview:detail];
         [_balls addObject:ball];
-        [_titles addObject:title];
-        [_details addObject:detail];
-        [_rings addObject:ring];
+        [_tints addObject:tint];
+        [_rings addObject:hair];      // 借用：hairline 常驻，不参与高亮
+        [_glows addObject:glow];
         [_arcs addObject:arc];
+        [_labels addObject:plate];
     }
     return self;
 }
 
 - (void)sl_show {
     if (!_balls.count) return;
-    for (NSInteger i = 0; i < 3; i++) {
+    for (NSInteger i = 0; i < (NSInteger)_balls.count; i++) {
         UIView *ball = _balls[i];
+        UIView *plate = _labels[i];
         CGPoint target = ball.center;
-        ball.center = CGPointMake(_anchor.x, _anchor.y);
+        CGPoint plateTarget = plate.center;
+        ball.center = _anchor;
+        plate.center = _anchor;
         ball.alpha = 0.0;
-        ball.transform = CGAffineTransformMakeScale(0.55, 0.55);
-        _titles[i].alpha = 0.0;
-        _details[i].alpha = 0.0;
-        [UIView animateWithDuration:0.30 delay:0.03 * i usingSpringWithDamping:0.78
+        plate.alpha = 0.0;
+        ball.transform = CGAffineTransformMakeScale(0.6, 0.6);
+        [UIView animateWithDuration:0.32 delay:0.04 * i usingSpringWithDamping:0.76
               initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
             ball.center = target;
+            plate.center = plateTarget;
             ball.alpha = 1.0;
+            plate.alpha = 1.0;
             ball.transform = CGAffineTransformIdentity;
-            self->_titles[i].alpha = 1.0;
-            self->_details[i].alpha = 1.0;
         } completion:nil];
     }
     [_tick invalidate];
@@ -4089,7 +4132,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
 
 - (void)sl_trackPoint:(CGPoint)p {
     NSInteger hit = -1;
-    CGFloat bestD = kSLFanBall * 0.82;
+    CGFloat bestD = kSLFanBall * 1.05;    // 命中范围略大于球，滑到球边上也算选中
     for (NSInteger i = 0; i < (NSInteger)_balls.count; i++) {
         CGPoint c = _balls[i].center;
         CGFloat d = hypot(p.x - c.x, p.y - c.y);
@@ -4101,10 +4144,11 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     _dwelled = NO;
     for (NSInteger i = 0; i < (NSInteger)_balls.count; i++) {
         BOOL on = (i == (NSInteger)hit);
-        [_rings[i] setOpacity:on ? 1.0 : 0.0];
+        [_glows[i] setOpacity:on ? 1.0 : 0.0];
         [_arcs[i] setOpacity:on ? 1.0 : 0.0];
         [_arcs[i] setStrokeEnd:0.0];
-        _balls[i].backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:on ? 0.18 : 0.10];
+        [_tints[i] setAlpha:on ? 0.18 : 0.0];
+        _balls[i].transform = on ? CGAffineTransformMakeScale(1.06, 1.06) : CGAffineTransformIdentity;
     }
     if (hit >= 0) {
         UISelectionFeedbackGenerator *g = [[UISelectionFeedbackGenerator alloc] init];
@@ -4119,7 +4163,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     [_arcs[_hover] setStrokeEnd:prog];
     if (prog >= 1.0 && !_dwelled) {
         _dwelled = YES;
-        _balls[_hover].backgroundColor = [SLFanAccent() colorWithAlphaComponent:0.26];
+        [_tints[_hover] setAlpha:0.32];
         UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [g impactOccurred];
     }

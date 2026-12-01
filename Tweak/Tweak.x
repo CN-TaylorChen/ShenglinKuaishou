@@ -566,66 +566,19 @@ static void setupCommentRecordHook(void) {
 
 #pragma mark - 私聊语音
 
-static void AWECAPrivateNotePath(NSString *path) {
-    AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
-    if (!path.length || !enhance.privateEnhanceEnabled) return;
-    if ([AWECARecordEnhance isPluginOwnedPath:path]) return;
-    if (enhance.privateSkipOnce) {
-        SLLog(@"IM 重放，跳过预转换 %@", path.lastPathComponent);
-        return;
-    }
-    if (!enhance.privateArmed) [enhance markPrivateTakeStarted];
-    enhance.privateRecordPath = path;
-    if ([enhance hasArmedLocalAudio]) {
-        SLLog(@"IM 已装填，跳过预转换 %@", path.lastPathComponent);
-        return;
-    }
-    [enhance privateBeginForSourcePath:path];
-}
-
 // 私聊终局：imVoiceRecorder:didStopRecordingWithIMVoiceInfo:  id self, SEL, id recorder, id info
 static void hook_imDidStop(id self, SEL _cmd, id recorder, id info) {
     AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
     NSString *path = AWECAAudioPathFromInfo(info);
     if (!path.length) path = AWECAPathFromValue(AWECASafeGet(recorder, @"url"));
-    SLLog(@"IM didStop path=%@ armed=%d", path.lastPathComponent, enhance.privateArmed);
-    @try { AWECAPrivateNotePath(path); } @catch (NSException *e) {}
+    SLLog(@"IM didStop path=%@", path.lastPathComponent);
 
-    // 自动 ASR+TTS（录音转语音）：流水线跑在插件私有副本上，成品必须就地写回
-    // 这份真实录音文件，否则快手传上去的还是原声（v0.1.13 的实测现象）。
-    // 绝不在这里阻塞：主线程一停，流水线自己的上传回调也跟着停（v0.1.14 实测：
-    // 等 8 秒把 TOS 上传饿到 9 秒后才发起，最后音还是原声）。
-    // 已经合成完的直接就地写回；没完成的转「装填给下一条」。
-    if (path.length && !enhance.privateSkipOnce && enhance.privateEnhanceEnabled &&
-        [enhance isEnhancingSourcePath:path]) {
-        double autoDur = 0;
-        // v0.1.17：这里必须等到合成完再放行，否则快手立刻把原声发出去，再弹「用这条」等于白发。
-        // 关键：不能 sleep —— 主线程一停流水线的回调也跟着停。改成「跑 runloop 泵」等待：
-        // 主线程仍然在转，流水线的 TOS/ASR/TTS 回调照常执行，我们只是把「放行发送」推迟几秒。
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
-        NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-        // 只轮询「还在不在合成」，不反复调用回写（回写会把文件重写一遍）
-        NSString *snap = [enhance snapshotPathForSourcePath:path];
-        while (snap.length && [enhance isEnhancingPath:snap] && [deadline timeIntervalSinceNow] > 0) {
-            @autoreleasepool {
-                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-            }
-        }
-        BOOL doneNow = [enhance applyFinishedEnhancementToSourcePath:path duration:&autoDur];
-        SLLog(@"IM 等待合成 %.2fs 结果=%@", CFAbsoluteTimeGetCurrent() - t0, doneNow ? @"ok" : @"未完成");
-        if (doneNow) {
-            SLLog(@"IM 自动合成回写 ok dur=%.2f", autoDur);
-            AWECAFixVoiceInfoDuration(info, autoDur);
-        } else if (enhance.armOnFinish == NO) {
-            enhance.armOnFinish = YES;
-            enhance.armSourcePath = path;
-            SLLog(@"IM 合成未完成，装填给下一条 path=%@", path.lastPathComponent);
-        }
-    }
+    // v0.1.20：私聊「录音转语音」（自动 ASR+TTS）整个功能删掉 —— 快手私聊松手即发，
+    // 合成永远赶不上发送窗口，用户要的是「只发一条合成音」，做不到就不保留半成品体验。
+    // 这里只留「槽位装填」（语音包 / 口令合成音）的就地替换。
 
     // 装填本地音频：私聊发送点即唯一替换处，就地覆盖后放行原生发送
-    if (path.length && !enhance.privateSkipOnce && [enhance hasArmedLocalAudio]) {
+    if (path.length && [enhance hasArmedLocalAudio]) {
         AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
         BOOL done = [r replaceAudioAtPath:path];
         [enhance consumeArmedLocalAudio];
@@ -648,28 +601,6 @@ static void setupIMRecordHook(void) {
         [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
         method_setImplementation(m, (IMP)hook_imDidStop);
         SLLog(@"SWIZZLE IM %@", NSStringFromClass(c));
-    }
-    // 私聊录音器落盘兜底
-    SEL finish = @selector(audioRecorderDidFinishRecording:successfully:);
-    for (Class c in AWECAClassesImplementing(finish, NO)) {
-        NSString *cn = NSStringFromClass(c);
-        if (![cn containsString:@"Voice"] && ![cn containsString:@"IM"]) continue;
-        // 只挂 KSIMVoiceRecorder 系
-        if (![cn hasPrefix:@"KSIM"]) continue;
-        if (!gOrigIMP) gOrigIMP = [NSMutableDictionary dictionary];
-        Method m = class_getInstanceMethod(c, finish);
-        IMP orig = method_getImplementation(m);
-        NSString *key = [NSString stringWithFormat:@"%@|%@", cn, NSStringFromSelector(finish)];
-        if ([gOrigIMP objectForKey:key]) continue;
-        [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
-        method_setImplementation(m, imp_implementationWithBlock(^(id s, id rec, BOOL ok){
-            IMP o = AWECAGetOrigIMP([s class], finish);
-            if (o) ((void (*)(id, SEL, id, BOOL))o)(s, finish, rec, ok);
-            if (!ok) return;
-            NSString *p = AWECAPathFromValue(AWECASafeGet(rec, @"url"));
-            if (p.length) AWECAPrivateNotePath(p);
-        }));
-        SLLog(@"SWIZZLE IM recorder %@", cn);
     }
 }
 
@@ -694,7 +625,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.19 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.20 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
