@@ -3933,6 +3933,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     CGPoint _captionCenter;
     NSString *_engineDetail;
     NSString *_packDetail;
+    CGFloat _baseRad;
 }
 
 - (instancetype)initWithHostSize:(CGSize)hostSize ballCenter:(CGPoint)center {
@@ -3971,8 +3972,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     }
     _engineDetail = engineDetail;
     _packDetail = packDetail;
-    NSArray *titleTexts = @[@"引擎", @"语音包", @"设置"];
-    NSArray *detailTexts = @[engineDetail, packDetail, @"打开设置"];
+    _baseRad = base * M_PI / 180.0;
     NSArray *symbols = @[@"waveform", @"person.wave.2.fill", @"gearshape.fill"];
 
     _balls = [NSMutableArray array];
@@ -4087,9 +4087,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     _captionLabel.textAlignment = NSTextAlignmentCenter;
     [_caption.contentView addSubview:_captionLabel];
     [self addSubview:_caption];
-    CGFloat baseRad = base * M_PI / 180.0;
-    _captionCenter = CGPointMake(center.x + (kSLFanRadius + 46.0) * cos(baseRad),
-                                 center.y + (kSLFanRadius + 46.0) * sin(baseRad));
+    _captionCenter = center;   // 真正的位置在 sl_updateCaptionForIndex: 里按文字宽度算
 
     return self;
 }
@@ -4186,7 +4184,12 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     _captionLabel.text = text;
     CGSize capSize = [_captionLabel sizeThatFits:CGSizeMake(240, 20)];
     CGFloat w = MIN(220, MAX(96, capSize.width + 24));
-    CGRect frame = CGRectMake(_captionCenter.x - w / 2, _captionCenter.y - 13, w, 26);
+    // 关键：说明条整条落在弧外 —— 中心距 = 半径 + 球半径 + 12pt 缝 + 半宽，
+    // 这样即使是横着装、字很长，最近边也不会碰到任何一颗球。
+    CGFloat dist = kSLFanRadius + kSLFanBall / 2.0 + 12.0 + w / 2.0;
+    CGPoint c = CGPointMake(_captionCenter.x + dist * cos(_baseRad),
+                            _captionCenter.y + dist * sin(_baseRad));
+    CGRect frame = CGRectMake(c.x - w / 2, c.y - 13, w, 26);
     frame.origin.x = MIN(MAX(frame.origin.x, 8), self.bounds.size.width - w - 8);
     frame.origin.y = MIN(MAX(frame.origin.y, 8), self.bounds.size.height - 34);
     _caption.frame = frame;
