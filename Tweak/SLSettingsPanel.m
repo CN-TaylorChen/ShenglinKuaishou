@@ -18,6 +18,7 @@
 #import "AWECATTSVoiceListController.h"
 #import "SLLogViewController.h"
 #import "SLEntry.h"
+#import "SLLog.h"
 #import "SLVoicePack.h"
 #import "SLVoicePackController.h"
 #import "SLAlignBox.h"
