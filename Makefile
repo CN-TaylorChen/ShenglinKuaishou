@@ -41,7 +41,10 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/AWECADownloadManager.m \
 	Tweak/AWECATOSUploader.m
 
-ShenglinKuaishou_CFLAGS = -fobjc-arc '-DSL_VERSION_STR=@"$(PACKAGE_VERSION)"'
+# v0.1.16：版本号直接从 control 抠，不依赖 Theos 的 PACKAGE_VERSION。
+# 之前标题栏一直卡在兜底 0.1.11，就是因为 PACKAGE_VERSION 在这条规则求值时还是空的。
+SL_CONTROL_VERSION := $(shell sed -n 's/^Version: *//p' $(THEOS_PROJECT_DIR)/control | tr -d '\r\n')
+ShenglinKuaishou_CFLAGS = -fobjc-arc '-DSL_VERSION_STR=@"$(SL_CONTROL_VERSION)"'
 ShenglinKuaishou_LDFLAGS = -Xlinker -not_for_dyld_shared_cache
 ShenglinKuaishou_FRAMEWORKS = UIKit Foundation AVFoundation CoreAudio CoreMedia AudioToolbox UniformTypeIdentifiers SafariServices PhotosUI
 ShenglinKuaishou_LIBRARIES = objc
