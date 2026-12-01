@@ -372,7 +372,7 @@ static void hook_createAttachment(id self, SEL _cmd, NSString *filePath, double 
 
         // ① 装填了本地音频（语音包 / 本地文件 / 文字合成）：直接换文件，跑赢上传。
         // 必须在 %orig 之前换——原生随后读该文件建附件并起上传。
-        if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
+        if (![enhance isCancelFresh] && [enhance hasArmedLocalAudio]) {
             BOOL done = [replacer replaceAudioAtPath:path];
             replacedNow = done;
             SLLog(@"CMT attach direct-replace %@ target=%@", done ? @"ok" : @"失败", path.lastPathComponent);
@@ -381,7 +381,7 @@ static void hook_createAttachment(id self, SEL _cmd, NSString *filePath, double 
             if (!done) [AWECAUtils showToast:@"替换失败，保留原声"];
         }
         // ② 自动 ASR+TTS：异步流水线，附件已建但内容随后就地覆盖（快手上传稍晚，实测可用）
-        else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
+        else if (![enhance isCancelFresh] && [enhance shouldRunForCommentRecording]) {
             SLFloatPush(SLFloatStateSynthesizing);
             [enhance beginIfNeededAtPath:path];
         }
@@ -435,14 +435,14 @@ static void hook_voiceDidFinish(id self, SEL _cmd, id voiceInfo) {
         SLLog(@"CMT didFinish path=%@ armedLocal=%d enh=%d cancel=%d",
               path.lastPathComponent, [enhance hasArmedLocalAudio],
               enhance.enhanceEnabled, enhance.cancelledTake);
-        if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
+        if (![enhance isCancelFresh] && [enhance hasArmedLocalAudio]) {
             AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
             BOOL done = [r replaceAudioAtPath:path];
             [enhance consumeArmedLocalAudio];
             SLFloatPushResult(done);
             SLLog(@"CMT didFinish replace %@", done ? @"ok" : @"失败");
             if (done) AWECAFixVoiceInfoDuration(voiceInfo, r.lastWrittenDuration);
-        } else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
+        } else if (![enhance isCancelFresh] && [enhance shouldRunForCommentRecording]) {
             SLFloatPush(SLFloatStateSynthesizing);
             [enhance beginIfNeededAtPath:path];
         } else {
@@ -460,14 +460,14 @@ static void hook_voiceDidStop(id self, SEL _cmd, id voiceInfo) {
         SLLog(@"CMT didStop path=%@ armedLocal=%d enh=%d", path.lastPathComponent,
               [enhance hasArmedLocalAudio], enhance.enhanceEnabled);
         // 装填了本地音频：在 VoiceInfo 落地前就地替换，双保险
-        if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
+        if (![enhance isCancelFresh] && [enhance hasArmedLocalAudio]) {
             AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
             BOOL done = [r replaceAudioAtPath:path];
             [enhance consumeArmedLocalAudio];
             SLFloatPushResult(done);
             SLLog(@"CMT didStop replace %@", done ? @"ok" : @"失败");
             if (done) AWECAFixVoiceInfoDuration(voiceInfo, r.lastWrittenDuration);
-        } else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
+        } else if (![enhance isCancelFresh] && [enhance shouldRunForCommentRecording]) {
             SLFloatPush(SLFloatStateSynthesizing);
             [enhance beginIfNeededAtPath:path];
         }
@@ -554,8 +554,9 @@ static void setupCommentRecordHook(void) {
             if ([gOrigIMP objectForKey:key]) continue;
             [gOrigIMP setObject:[NSValue valueWithPointer:orig] forKey:key];
             method_setImplementation(m, imp_implementationWithBlock(^(id s){
-                [[AWECARecordEnhance shared] markCommentTakeCancelled];
-                SLFloatPush(SLFloatStateIdle);
+                // v0.1.22：这个是「面板停止录音」，正常松手也会走，绝不能当取消 ——
+                // 原来在这里置 cancelledTake，正常一条录音也会被判成取消，替换就随机失效。
+                SLLog(@"CMT 面板停止录音（正常收尾，不置取消标记）");
                 IMP o = AWECAGetOrigIMP([s class], sel);
                 if (o) ((void (*)(id, SEL))o)(s, sel);
             }));
@@ -625,7 +626,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.21 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.22 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。

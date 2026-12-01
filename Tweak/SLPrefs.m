@@ -92,6 +92,7 @@ static void SLPrefsRecord(NSString *key, id value) {
 static IMP sSLPrefsOrigSetObject = NULL;
 static IMP sSLPrefsOrigSetBool = NULL;
 static IMP sSLPrefsOrigSetInteger = NULL;
+static IMP sSLPrefsOrigSetFloat = NULL;
 static IMP sSLPrefsOrigRemove = NULL;
 
 static void hook_prefsSetObject(id self, SEL _cmd, id value, NSString *key) {
@@ -106,6 +107,11 @@ static void hook_prefsSetBool(id self, SEL _cmd, BOOL value, NSString *key) {
 
 static void hook_prefsSetInteger(id self, SEL _cmd, NSInteger value, NSString *key) {
     if (sSLPrefsOrigSetInteger) ((void (*)(id, SEL, NSInteger, id))sSLPrefsOrigSetInteger)(self, _cmd, value, key);
+    @try { SLPrefsRecord(key, @(value)); } @catch (NSException *e) {}
+}
+
+static void hook_prefsSetFloat(id self, SEL _cmd, float value, NSString *key) {
+    if (sSLPrefsOrigSetFloat) ((void (*)(id, SEL, float, id))sSLPrefsOrigSetFloat)(self, _cmd, value, key);
     @try { SLPrefsRecord(key, @(value)); } @catch (NSException *e) {}
 }
 
@@ -161,11 +167,39 @@ void SLPrefsInstall(void) {
         SLPrefsSwizzle(cls, @selector(setObject:forKey:), (IMP)hook_prefsSetObject, &sSLPrefsOrigSetObject);
         SLPrefsSwizzle(cls, @selector(setBool:forKey:), (IMP)hook_prefsSetBool, &sSLPrefsOrigSetBool);
         SLPrefsSwizzle(cls, @selector(setInteger:forKey:), (IMP)hook_prefsSetInteger, &sSLPrefsOrigSetInteger);
+        SLPrefsSwizzle(cls, @selector(setFloat:forKey:), (IMP)hook_prefsSetFloat, &sSLPrefsOrigSetFloat);
         SLPrefsSwizzle(cls, @selector(removeObjectForKey:), (IMP)hook_prefsRemove, &sSLPrefsOrigRemove);
-        SLLog(@"PREFS hook %@ set=%d bool=%d int=%d rm=%d",
+        SLLog(@"PREFS hook %@ set=%d bool=%d int=%d float=%d rm=%d",
               NSStringFromClass(cls),
               sSLPrefsOrigSetObject != NULL, sSLPrefsOrigSetBool != NULL,
-              sSLPrefsOrigSetInteger != NULL, sSLPrefsOrigRemove != NULL);
+              sSLPrefsOrigSetInteger != NULL, sSLPrefsOrigSetFloat != NULL,
+              sSLPrefsOrigRemove != NULL);
+
+        // ②.5 v0.1.22：快手（加固包）有时在启动后一两秒又把 defaults 域重置一遍，
+        // 我们早期灌进去的音色/口令/滑杆就被清空 —— 表现为「设置里好多选项被重置」。
+        // 这里晚一拍再补一次：只补「当前为空」的键，用户新改的值不动。回到前台也补一次。
+        static void (^reapply)(void) = ^{
+            NSUserDefaults *dd = [NSUserDefaults standardUserDefaults];
+            NSDictionary *snap = nil;
+            @synchronized (gSLPrefsMirror) { snap = [gSLPrefsMirror copy]; }
+            NSInteger n = 0;
+            for (id k in snap) {
+                id v = snap[k];
+                id cur = [dd objectForKey:k];
+                BOOL empty = !cur || ([cur isKindOfClass:[NSString class]] && [cur length] == 0);
+                if (!empty) continue;
+                [dd setObject:v forKey:k];
+                n++;
+            }
+            if (n) {
+                [dd synchronize];
+                SLLog(@"PREFS 补写 %ld 项（启动后被重置的键）", (long)n);
+            }
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ reapply(); });
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                          object:nil queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *n) { reapply(); }];
 
         // ③ 进后台/退出前兜一次，防止 debounce 还没跑到就被杀
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification

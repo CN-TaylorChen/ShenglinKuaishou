@@ -15,6 +15,8 @@
 @property (nonatomic, assign) BOOL enhanceEnabled;
 @property (nonatomic, assign, readonly) BOOL armed;
 @property (nonatomic, assign, readonly) BOOL cancelledTake;
+/// 取消标记是否还在有效窗口内（>1s 视为陈旧，放行本条录音）
+- (BOOL)isCancelFresh;
 
 + (BOOL)shouldShowStatusDot;
 + (void)refreshStatusDots;

@@ -64,7 +64,8 @@ static NSString *AWECAASRCodeHint(NSString *code) {
 @property (nonatomic, strong) NSMutableArray *waiters;   // 元素：@{@"path": 路径, @"block": completion}
 @property (nonatomic, assign) BOOL finishedOnce;
 @property (nonatomic, assign) NSUInteger pipelineEpoch;
-@property (nonatomic, assign) BOOL cancelledTake; // 取消后待消费的残留标记，供钩子识别取消的 DidFinishRecording
+@property (nonatomic, assign) BOOL cancelledTake;
+@property (nonatomic, assign) CFAbsoluteTime cancelStamp; // 取消后待消费的残留标记，供钩子识别取消的 DidFinishRecording
 @property (nonatomic, copy) NSString *lastASRText;
 @property (nonatomic, copy) NSString *inFlightSourcePath;         // 在飞流水线对应的源路径（取消精确作废用）
 @property (nonatomic, strong) NSMutableSet<NSString *> *abortedWaiterPaths;   // 被取消的排队 waiter
@@ -121,6 +122,7 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
 
 - (void)markCommentTakeCancelled {
     self.armed = NO;
+    self.cancelStamp = CFAbsoluteTimeGetCurrent();
     // 状态标记（非时间窗口）：取消后任何迟到的 DidFinishRecording 都是这一遍的残留，
     // 直到下次 markCommentTakeStarted 才放行——主线程忙时完成回调可能迟到任意久
     self.cancelledTake = YES;
@@ -130,6 +132,14 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
 }
 
 // 私聊场景：armed 独立于评论区，取消作废逻辑完全复用（评论区与私聊 UI 互斥，同一时刻只会有一个在录音）
+// v0.1.22：取消标记只在「取消后 1 秒内」算数。
+// 原来它是个直到下次 start 才清的粘滞位，而快手的 start 钩子经常不命中（日志里从没出现过），
+// 于是一次取消之后所有后续录音都被判成 cancelled，评论区替换就时好时坏。
+- (BOOL)isCancelFresh {
+    if (!self.cancelledTake) return NO;
+    return (CFAbsoluteTimeGetCurrent() - self.cancelStamp) < 1.0;
+}
+
 - (void)invalidatePipeline:(NSString *)message {
     if (!self.busy) return;
     self.pipelineEpoch += 1;

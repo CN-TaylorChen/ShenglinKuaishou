@@ -3947,15 +3947,13 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     self.userInteractionEnabled = NO;      // 手势还挂在球上，扇只负责画
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-    // 扇口朝屏幕内侧展开：看球离哪条边最近
-    CGFloat dl = center.x, dr = hostSize.width - center.x;
-    CGFloat dt = center.y, db = hostSize.height - center.y;
-    CGFloat best = MIN(MIN(dl, dr), MIN(dt, db));
+    // v0.1.22：扇口朝向改成「左右优先」，左右两边完全镜像。
+    // 原来是「离哪条边最近就朝哪边」，球贴在屏幕下半部时会被判成「靠下」→ 朝上扇，
+    // 贴在左右边时朝内侧扇，同一个球位换个象限姿态就变，用户看到的就是「左边右边不一样」。
     CGFloat base = 0;
-    if (best == dr) base = 180;
-    else if (best == dl) base = 0;
-    else if (best == dt) base = 90;
-    else base = 270;
+    if (center.x <= hostSize.width / 2.0 - 48.0) base = 0;        // 靠左 → 向右扇
+    else if (center.x >= hostSize.width / 2.0 + 48.0) base = 180; // 靠右 → 向左扇
+    else base = (center.y < hostSize.height / 2.0) ? 90 : 270;    // 屏幕中间才按上下
 
     AWECATTSManager *mgr = [AWECATTSManager shared];
     NSString *engineDetail = mgr.fishEngine ? @"Fish Audio" : @"火山引擎";
@@ -4153,6 +4151,9 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
 
 - (void)sl_tick {
     if (_hover < 0 || _hover >= (NSInteger)_balls.count) return;
+    // v0.1.22：只有「有二级动作」的球才画长按进度环 / 震一下。
+    // 设置球点了就是打开设置页，没有停留动作，给进度环和震动只会让人以为它还有下文。
+    if (_hover == 2) return;
     double elapsed = CFAbsoluteTimeGetCurrent() - _hoverAt;
     CGFloat prog = (CGFloat)MIN(1.0, MAX(0.0, elapsed / kSLFanDwell));
     [_arcs[_hover] setStrokeEnd:prog];
