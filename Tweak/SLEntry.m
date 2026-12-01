@@ -314,6 +314,7 @@ static UIImage *SLTransparentImage(void) {
 - (void)sl_trackPoint:(CGPoint)p;
 @property (nonatomic, readonly) NSInteger slPicked;    // 松手落点，-1 = 没落在任何球上
 @property (nonatomic, readonly) BOOL slDwelled;        // 松手时是否已停留满 0.6s
+- (void)sl_updateCaptionForIndex:(NSInteger)idx dwell:(BOOL)dwell;
 @end
 
 static SLFanKSView *sSLFanView = nil;   // v0.1.19 长按扇（当前展开中的那一张）
@@ -3927,7 +3928,11 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     NSMutableArray<CAShapeLayer *> *_rings;
     NSMutableArray<CAShapeLayer *> *_glows;
     NSMutableArray<CAShapeLayer *> *_arcs;
-    NSMutableArray<UIView *> *_labels;
+    UIVisualEffectView *_caption;   // v0.1.21：唯一一条说明条，固定放在弧外
+    UILabel *_captionLabel;
+    CGPoint _captionCenter;
+    NSString *_engineDetail;
+    NSString *_packDetail;
 }
 
 - (instancetype)initWithHostSize:(CGSize)hostSize ballCenter:(CGPoint)center {
@@ -3964,6 +3969,8 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
             }
         }
     }
+    _engineDetail = engineDetail;
+    _packDetail = packDetail;
     NSArray *titleTexts = @[@"引擎", @"语音包", @"设置"];
     NSArray *detailTexts = @[engineDetail, packDetail, @"打开设置"];
     NSArray *symbols = @[@"waveform", @"person.wave.2.fill", @"gearshape.fill"];
@@ -3973,7 +3980,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     _rings = [NSMutableArray array];
     _glows = [NSMutableArray array];
     _arcs = [NSMutableArray array];
-    _labels = [NSMutableArray array];
+
 
     UIColor *hairColor = [[UIColor whiteColor] colorWithAlphaComponent:0.62];
 
@@ -4057,38 +4064,33 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
         arc.opacity = 0.0;
         [ball.layer addSublayer:arc];
 
-        // 文字标签：底下垫一块毛玻璃，浅色背景上不会糊成一片
-        UIVisualEffectView *plate = [[UIVisualEffectView alloc]
-            initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
-        plate.frame = CGRectMake(c.x - 40, CGRectGetMaxY(ball.frame) + 3, 80, 28);
-        plate.layer.cornerRadius = 10;
-        plate.layer.cornerCurve = kCACornerCurveContinuous;
-        plate.clipsToBounds = YES;
-        plate.userInteractionEnabled = NO;
-
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 2, 80, 12)];
-        title.text = titleTexts[i];
-        title.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
-        title.textColor = [UIColor labelColor];
-        title.textAlignment = NSTextAlignmentCenter;
-        [plate.contentView addSubview:title];
-
-        UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(0, 13, 80, 11)];
-        detail.text = detailTexts[i];
-        detail.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightRegular];
-        detail.textColor = [[UIColor labelColor] colorWithAlphaComponent:0.62];
-        detail.textAlignment = NSTextAlignmentCenter;
-        [plate.contentView addSubview:detail];
-
-        [self addSubview:plate];
+        [self addSubview:ball];
         [self addSubview:ball];
         [_balls addObject:ball];
         [_tints addObject:tint];
         [_rings addObject:hair];      // 借用：hairline 常驻，不参与高亮
         [_glows addObject:glow];
         [_arcs addObject:arc];
-        [_labels addObject:plate];
+
     }
+    // v0.1.21：不再每球挂标签（相邻球垂直间距只有 54pt，31pt 的标签必然压下一颗球）。
+    // 改成扇外唯一一条说明条：内容跟着手指走，位置固定在弧的外侧，结构上不可能叠球。
+    _caption = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+    _caption.layer.cornerRadius = 13;
+    _caption.layer.cornerCurve = kCACornerCurveContinuous;
+    _caption.clipsToBounds = YES;
+    _caption.alpha = 0.0;
+    _caption.userInteractionEnabled = NO;
+    _captionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _captionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    _captionLabel.textColor = [UIColor labelColor];
+    _captionLabel.textAlignment = NSTextAlignmentCenter;
+    [_caption.contentView addSubview:_captionLabel];
+    [self addSubview:_caption];
+    CGFloat baseRad = base * M_PI / 180.0;
+    _captionCenter = CGPointMake(center.x + (kSLFanRadius + 46.0) * cos(baseRad),
+                                 center.y + (kSLFanRadius + 46.0) * sin(baseRad));
+
     return self;
 }
 
@@ -4096,20 +4098,14 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
     if (!_balls.count) return;
     for (NSInteger i = 0; i < (NSInteger)_balls.count; i++) {
         UIView *ball = _balls[i];
-        UIView *plate = _labels[i];
         CGPoint target = ball.center;
-        CGPoint plateTarget = plate.center;
         ball.center = _anchor;
-        plate.center = _anchor;
         ball.alpha = 0.0;
-        plate.alpha = 0.0;
         ball.transform = CGAffineTransformMakeScale(0.6, 0.6);
         [UIView animateWithDuration:0.32 delay:0.04 * i usingSpringWithDamping:0.76
               initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
             ball.center = target;
-            plate.center = plateTarget;
             ball.alpha = 1.0;
-            plate.alpha = 1.0;
             ball.transform = CGAffineTransformIdentity;
         } completion:nil];
     }
@@ -4150,6 +4146,7 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
         [_tints[i] setAlpha:on ? 0.18 : 0.0];
         _balls[i].transform = on ? CGAffineTransformMakeScale(1.06, 1.06) : CGAffineTransformIdentity;
     }
+    [self sl_updateCaptionForIndex:hit dwell:NO];
     if (hit >= 0) {
         UISelectionFeedbackGenerator *g = [[UISelectionFeedbackGenerator alloc] init];
         [g selectionChanged];
@@ -4166,6 +4163,37 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
         [_tints[_hover] setAlpha:0.32];
         UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [g impactOccurred];
+        [self sl_updateCaptionForIndex:_hover dwell:YES];
+    }
+}
+
+// v0.1.21：说明条内容 —— 同一时刻只有一条，位置固定在弧外侧，不会跟球重叠
+- (void)sl_updateCaptionForIndex:(NSInteger)idx dwell:(BOOL)dwell {
+    NSString *text = nil;
+    if (idx == 0) {
+        text = dwell ? [NSString stringWithFormat:@"引擎 · %@　松手选音色", _engineDetail]
+                     : [NSString stringWithFormat:@"引擎 · %@　短按切换", _engineDetail];
+    } else if (idx == 1) {
+        text = dwell ? [NSString stringWithFormat:@"语音包 · %@　松手打开列表", _packDetail]
+                     : [NSString stringWithFormat:@"语音包 · %@　短按装载／卸载", _packDetail];
+    } else if (idx == 2) {
+        text = @"设置 · 打开设置页";
+    }
+    if (!text.length) {
+        [UIView animateWithDuration:0.12 animations:^{ self->_caption.alpha = 0.0; }];
+        return;
+    }
+    _captionLabel.text = text;
+    CGSize capSize = [_captionLabel sizeThatFits:CGSizeMake(240, 20)];
+    CGFloat w = MIN(220, MAX(96, capSize.width + 24));
+    CGRect frame = CGRectMake(_captionCenter.x - w / 2, _captionCenter.y - 13, w, 26);
+    frame.origin.x = MIN(MAX(frame.origin.x, 8), self.bounds.size.width - w - 8);
+    frame.origin.y = MIN(MAX(frame.origin.y, 8), self.bounds.size.height - 34);
+    _caption.frame = frame;
+    _captionLabel.frame = CGRectMake(0, 0, w, 26);
+    if (_caption.alpha < 0.5) {
+        _caption.alpha = 0.0;
+        [UIView animateWithDuration:0.16 animations:^{ self->_caption.alpha = 1.0; }];
     }
 }
 
