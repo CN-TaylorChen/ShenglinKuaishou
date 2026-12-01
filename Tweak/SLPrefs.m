@@ -40,7 +40,7 @@ static void SLPrefsSaveNow(void) {
         @synchronized (gSLPrefsMirror) {
             [gSLPrefsMirror enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
                 if (SLPrefsKeyEligible(k) && SLPrefsJSONSafe(v)) safe[k] = v;
-            });
+            }];
         }
         if (!safe.count) return;
         NSError *err = nil;
