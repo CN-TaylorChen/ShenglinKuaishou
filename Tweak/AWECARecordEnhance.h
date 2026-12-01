@@ -82,6 +82,15 @@
 - (void)resetPrivateTake;
 - (BOOL)shouldSkipStickyReplaceForPath:(NSString *)path;
 
+// ===== 私聊 ASR 结果回写真实文件（v0.1.14）=====
+// v1.4.6 的快照隔离把流水线跑在私有副本上，合成结果只写进副本；
+// 快手真正上传的是录音器原始文件，于是「识别成功但发出去还是原声」。
+// 发送时机（didStop）调用下面两个方法：等合成完，再把成品就地写回原文件。
+- (BOOL)isEnhancingSourcePath:(NSString *)sourcePath;
+- (BOOL)applyFinishedEnhancementToSourcePath:(NSString *)sourcePath
+                                     timeout:(NSTimeInterval)seconds
+                                    duration:(double *)outDuration;
+
 - (void)beginIfNeededAtPath:(NSString *)path;
 - (void)waitForEnhancedPath:(NSString *)path
                  completion:(void(^)(BOOL ok, NSString *message))completion;

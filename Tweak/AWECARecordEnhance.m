@@ -548,6 +548,56 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
     }];
 }
 
+#pragma mark - 私聊 ASR 结果回写真实文件（v0.1.14）
+
+// 这条源路径的增强流水线是否「在飞」或「已有成品」——didStop 时据此决定要不要等
+- (BOOL)isEnhancingSourcePath:(NSString *)sourcePath {
+    if (!sourcePath.length) return NO;
+    NSString *snap = self.snapMap[sourcePath];
+    if (!snap.length) return NO;
+    if (self.busy && [self.inFlightPath isEqualToString:snap]) return YES;
+    if ([self.lastEnhancedPath isEqualToString:snap]) return YES;
+    return NO;
+}
+
+// 等该源路径的流水线收尾（最多 seconds 秒），成功就把成品就地写回源文件。
+// 主线程上必须「泵」runloop：流水线的完成回调都在主队列，直接 sleep 会把自己锁死。
+- (BOOL)applyFinishedEnhancementToSourcePath:(NSString *)sourcePath
+                                     timeout:(NSTimeInterval)seconds
+                                    duration:(double *)outDuration {
+    if (!sourcePath.length) return NO;
+    NSString *snap = self.snapMap[sourcePath];
+    if (!snap.length) {
+        SLLog(@"IM 回写：无快照 %@", sourcePath.lastPathComponent);
+        return NO;
+    }
+    BOOL isMain = [NSThread isMainThread];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while ([deadline timeIntervalSinceNow] > 0) {
+        if (!self.busy || ![self.inFlightPath isEqualToString:snap]) break;
+        if (isMain) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        } else {
+            [NSThread sleepForTimeInterval:0.02];
+        }
+    }
+    if (![self.lastEnhancedPath isEqualToString:snap]) {
+        SLLog(@"IM 回写放弃：合成未完成 %@", sourcePath.lastPathComponent);
+        return NO;
+    }
+    double dur = 0;
+    NSUInteger len = 0;
+    BOOL ok = [SLKSAudioWriter writeAudioFile:snap toPath:sourcePath duration:&dur bytes:&len];
+    if (ok) {
+        if (outDuration) *outDuration = dur;
+        SLLog(@"IM 回写 ok len=%lu dur=%.2f target=%@", (unsigned long)len, dur, sourcePath.lastPathComponent);
+    } else {
+        SLLog(@"IM 回写失败 target=%@", sourcePath.lastPathComponent);
+    }
+    return ok;
+}
+
 #pragma mark - 语音识别
 
 - (NSString *)audioFormatForPath:(NSString *)path {

@@ -221,7 +221,7 @@ static BOOL SLHitInInputBar(UIView *hit, UIView *input) {
     if (!hit || !input || hit == input) return NO;
     if ([hit isDescendantOfView:input]) return NO;
     UIView *anc = input.superview;
-    for (int i = 0; i < 3 && anc; i++, anc = anc.superview) {
+    for (int i = 0; i < 6 && anc; i++, anc = anc.superview) {
         if (![hit isDescendantOfView:anc]) continue;
         CGRect hr = [hit convertRect:hit.bounds toView:nil];
         CGRect ir = [input convertRect:input.bounds toView:nil];
@@ -284,6 +284,24 @@ static IMP sSLOrigAppSendEvent = NULL;
 static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
     @try {
         UIView *input = SLResolveInput();
+        // v0.1.14 诊断：点击结束时若一个输入框都没解析到，说明「输入框被我方缓存丢了」，
+        // 与「用户压根没点发送」是两回事，必须分开记，否则日志只有沉默。
+        if (event && event.type == UIEventTypeTouches && !input) {
+            for (UITouch *t in event.allTouches) {
+                if (t.phase != UITouchPhaseEnded) continue;
+                UIWindow *w = t.window;
+                if (!w) continue;
+                CGPoint p = [t locationInView:w];
+                UIView *hit = [w hitTest:p withEvent:event];
+                static NSTimeInterval sLastNoInput = 0;
+                NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+                if (now - sLastNoInput > 0.8) {
+                    sLastNoInput = now;
+                    SLLog(@"SL-MOMO: tap-noinput hit=%@ pt=%.0f,%.0f", NSStringFromClass([hit class]), p.x, p.y);
+                }
+                break;
+            }
+        }
         if (event && event.type == UIEventTypeTouches && input && !sSLSendingCommand) {
             NSString *raw = SLBallRawText(input);
             if (SLCommandText(raw).length) {

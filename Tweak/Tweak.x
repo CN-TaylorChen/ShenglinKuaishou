@@ -13,6 +13,7 @@
 #import "AWECATTSManager.h"
 #import "SLEntry.h"
 #import "SLLog.h"
+#import "SLPrefs.h"
 #import "SLWatchOnce.h"
 #import "SLProfile.h"
 #import "SLBallCommand.h"
@@ -590,6 +591,17 @@ static void hook_imDidStop(id self, SEL _cmd, id recorder, id info) {
     SLLog(@"IM didStop path=%@ armed=%d", path.lastPathComponent, enhance.privateArmed);
     @try { AWECAPrivateNotePath(path); } @catch (NSException *e) {}
 
+    // 自动 ASR+TTS（录音转语音）：流水线跑在插件私有副本上，成品必须就地写回
+    // 这份真实录音文件，否则快手传上去的还是原声（v0.1.13 的实测现象）。
+    if (path.length && !enhance.privateSkipOnce && enhance.privateEnhanceEnabled &&
+        [enhance isEnhancingSourcePath:path]) {
+        double autoDur = 0;
+        SLLog(@"IM 等待合成 %@", path.lastPathComponent);
+        BOOL wrote = [enhance applyFinishedEnhancementToSourcePath:path timeout:8.0 duration:&autoDur];
+        SLLog(@"IM 自动合成回写 %@ dur=%.2f", wrote ? @"ok" : @"失败", autoDur);
+        if (wrote) AWECAFixVoiceInfoDuration(info, autoDur);
+    }
+
     // 装填本地音频：私聊发送点即唯一替换处，就地覆盖后放行原生发送
     if (path.length && !enhance.privateSkipOnce && [enhance hasArmedLocalAudio]) {
         AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
@@ -654,7 +666,13 @@ static void SLInstallAllSwizzles(void) {
         // v0.1.3：第一件事先落一行「我进来了」。
         // 以前这条日志排在所有装配之后，一旦前面某步抛异常，日志里连「dylib 有没有
         // 被加载」都看不出来，只能靠猜。
-        SLLog(@"==== 声临·快手版 v0.1.13 loading into %@ ====",
+        // v0.1.14：最早一步把 prefs.json 灌回 NSUserDefaults ——
+        // 快手的 defaults 重启即清零，不先恢复后面所有开关/凭证都是默认值。
+        @try { SLPrefsInstall(); } @catch (NSException *e) {
+            SLLog(@"PREFS 安装失败: %@", e);
+        }
+
+        SLLog(@"==== 声临·快手版 v0.1.14 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
