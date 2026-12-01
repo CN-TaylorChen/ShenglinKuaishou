@@ -85,5 +85,9 @@ void SLClearArmedAudio(void);
 BOOL SLTTSPageIsEnabled(void);
 BOOL SLTTSPageArm(NSString *audioPath, double duration, NSData *pcm16k, NSString *text);
 
+// v0.1.7：#tts 口令（合成 → 装填 → 试听）与 #听 试听。实现放在 Tweak.x。
+void SLQuickTTSFromText(NSString *text);
+BOOL SLQuickAuditionArmed(void);
+
 @interface SLFloatIconController : UITableViewController
 @end

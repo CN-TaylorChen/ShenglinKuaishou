@@ -4,6 +4,7 @@
 #import "AWECAAudioReplacer.h"
 #import "AWECAUtils.h"
 #import "SLKSAudioWriter.h"
+#import "SLLog.h"
 
 #define kAWECATTSAudioPath @"AWECATTSAudioPath"
 
@@ -158,7 +159,7 @@
                                        toPath:targetPath
                                      duration:&dur
                                         bytes:&len];
-    NSLog(@"AWECA-REPLACE: in-place %@ len=%lu ok=%d dur=%.2f",
+    SLLog(@"AWECA-REPLACE: in-place %@ len=%lu ok=%d dur=%.2f",
           targetPath.lastPathComponent, (unsigned long)len, ok ? 1 : 0, dur);
 
     if (ok) {
@@ -167,7 +168,7 @@
         NSData *head = fh ? [fh readDataOfLength:4] : nil;
         @try { [fh closeFile]; } @catch (NSException *e) {}
         const UInt8 *b = head.bytes;
-        NSLog(@"AWECA-REPLACE: verify head=%02X%02X%02X%02X adts=%d",
+        SLLog(@"AWECA-REPLACE: verify head=%02X%02X%02X%02X adts=%d",
               head.length > 0 ? b[0] : 0, head.length > 1 ? b[1] : 0,
               head.length > 2 ? b[2] : 0, head.length > 3 ? b[3] : 0,
               [SLKSAudioWriter isADTSData:head] ? 1 : 0);

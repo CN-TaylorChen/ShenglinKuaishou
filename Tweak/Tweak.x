@@ -17,6 +17,8 @@
 #import "SLProfile.h"
 #import "SLBallCommand.h"
 #import "SLVoicePack.h"
+#import "SLAuditionPanel.h"
+#import "SLPipeline.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
@@ -36,6 +38,64 @@ static void SLFloatPush(SLFloatState st) {
 static void SLFloatPushResult(BOOL ok) {
     (void)ok;
     SLFloatPush(SLFloatStateIdle);
+}
+
+
+#pragma mark - 快捷合成（#tts 口令）与试听
+
+static void SLQuickTTSStart(NSString *text);
+
+// 口令：#tts 文字#  →  合成 → 装填 → 弹试听卡片
+void SLQuickTTSFromText(NSString *text) {
+    if (!text.length) return;
+    SLQuickTTSStart(text);
+}
+
+static void SLQuickTTSStart(NSString *text) {
+    SLFloatPush(SLFloatStateSynthesizing);
+    SLLog(@"CMD tts begin len=%lu text=%@", (unsigned long)text.length, text);
+    [[SLPipeline shared] synthesizeMessageText:text completion:^(BOOL ok, NSString *outPath, double dur, NSString *message) {
+        if (!ok || !outPath.length) {
+            SLLog(@"CMD tts fail: %@", message ?: @"?");
+            SLFloatPush(SLFloatStateIdle);
+            [AWECAUtils showToast:(message.length ? message : @"合成失败")];
+            return;
+        }
+        SLLog(@"CMD tts ok %@ %.2fs", outPath.lastPathComponent, dur);
+        // 先装填：用户点「用这条」就已经能发，不用再等一次合成
+        SLTTSPageArm(outPath, dur, nil, text);
+        [SLAuditionPanel presentWithAudioPath:outPath duration:dur text:text
+                                        onUse:^{
+                                            SLLog(@"CMD tts use -> 保持装填");
+                                            [AWECAUtils showToast:@"回快手录一条，松手就发这条"];
+                                        }
+                                     onCancel:^{
+                                            SLLog(@"CMD tts cancel -> 清槽");
+                                            SLClearArmedAudio();
+                                        }
+                                      onRetry:^{
+                                            SLLog(@"CMD tts retry");
+                                            SLQuickTTSStart(text);
+                                        }];
+    }];
+}
+
+// 口令：#听 / #试听  →  试听槽位里已装填的那条
+BOOL SLQuickAuditionArmed(void) {
+    AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
+    NSString *p = r.replacementAudioPath;
+    if (!r.enabled || !p.length) {
+        SLLog(@"CMD audition: 槽位空");
+        [AWECAUtils showToast:@"槽位是空的，先合成或选一条语音包"];
+        return NO;
+    }
+    double dur = [AWECAUtils audioDurationAtPath:p];
+    SLLog(@"CMD audition %@ %.2fs", p.lastPathComponent, dur);
+    [SLAuditionPanel presentWithAudioPath:p duration:dur text:@"当前槽位里的语音"
+                                    onUse:^{ SLLog(@"CMD audition use"); }
+                                 onCancel:^{ SLLog(@"CMD audition cancel"); }
+                                  onRetry:^{ SLLog(@"CMD audition retry（无来源，忽略）"); }];
+    return YES;
 }
 
 #pragma mark - 设置页 ↔ 替换槽 桥
@@ -536,7 +596,7 @@ static void SLInstallAllSwizzles(void) {
         // v0.1.3：第一件事先落一行「我进来了」。
         // 以前这条日志排在所有装配之后，一旦前面某步抛异常，日志里连「dylib 有没有
         // 被加载」都看不出来，只能靠猜。
-        SLLog(@"==== 声临·快手版 v0.1.5 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.7 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。

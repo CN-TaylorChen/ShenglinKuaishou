@@ -71,6 +71,59 @@ static NSString *SLBallMatchToken(NSString *scan, NSRange *outRange) {
     return bestToken;
 }
 
+
+// v0.1.7：带文字的口令 —— #tts 文字  这类没法当「结尾 token」精确匹配，
+// 用「结束符 # 或 ; 或换行」收尾，命中后把整段口令（含正文）一起回删。
+//   #tts 你好#      合成「你好」，装填并弹试听
+//   #听 / #试听     只听槽位里现有那条
+static BOOL SLBallHandleTextCommand(id obj, NSString *raw, NSString *scan) {
+    NSArray<NSString *> *prefixes = @[@"#tts ", @"#语音 ", @"#合成 "];
+    for (NSString *pfx in prefixes) {
+        NSRange r = [scan rangeOfString:pfx options:(NSBackwardsSearch | NSCaseInsensitiveSearch)];
+        if (r.location == NSNotFound) continue;
+        // 正文必须已经「收尾」，否则用户还在打字
+        NSString *tail = [scan substringFromIndex:NSMaxRange(r)];
+        if (!([tail hasSuffix:@"#"] || [tail hasSuffix:@";"] || [tail hasSuffix:@"\n"])) return NO;
+        NSString *text = [tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (text.length) text = [text substringToIndex:text.length - 1];   // 去掉结束符
+        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSUInteger del = raw.length - r.location;
+        sSLBallBusy = YES;
+        @try {
+            if (!SLBallErase(obj, del)) {
+                if ([obj isKindOfClass:[UITextField class]]) ((UITextField *)obj).text = @"";
+                else if ([obj isKindOfClass:[UITextView class]]) ((UITextView *)obj).text = @"";
+            }
+            SLLog(@"SL-MOMO: #tts command textLen=%lu", (unsigned long)text.length);
+            if (text.length) SLQuickTTSFromText(text);
+        } @finally {
+            sSLBallBusy = NO;
+        }
+        return YES;
+    }
+
+    // #听 / #试听：结尾 token，直接试听槽位
+    NSString *trim = [scan stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    for (NSString *t in @[@"#听", @"#试听"]) {
+        if (![trim hasSuffix:t]) continue;
+        NSRange r = [trim rangeOfString:t options:NSBackwardsSearch];
+        NSUInteger del = raw.length - r.location;
+        sSLBallBusy = YES;
+        @try {
+            if (!SLBallErase(obj, del)) {
+                if ([obj isKindOfClass:[UITextField class]]) ((UITextField *)obj).text = @"";
+                else if ([obj isKindOfClass:[UITextView class]]) ((UITextView *)obj).text = @"";
+            }
+            SLLog(@"SL-MOMO: %@ command", t);
+            SLQuickAuditionArmed();
+        } @finally {
+            sSLBallBusy = NO;
+        }
+        return YES;
+    }
+    return NO;
+}
+
 static void SLBallHandleChange(NSNotification *note) {
     if (sSLBallBusy) return;   // 回删本身会再触发通知，别递归
     id obj = note.object;
@@ -80,6 +133,7 @@ static void SLBallHandleChange(NSNotification *note) {
     if (!raw.length) return;
 
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
+    if (SLBallHandleTextCommand(obj, raw, scan)) return;
     NSRange r = NSMakeRange(NSNotFound, 0);
     NSString *token = SLBallMatchToken(scan, &r);
     if (!token) return;

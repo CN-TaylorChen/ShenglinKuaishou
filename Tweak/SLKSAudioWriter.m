@@ -12,6 +12,7 @@
 #import "SLKSAudioWriter.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import "SLLog.h"
 
 typedef struct {
     const UInt8 *pcm;
@@ -307,12 +308,12 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     NSString *msg = nil;
     NSData *pcm = [self pcmFromFile:srcPath rate:16000 channels:1 message:&msg];
     if (!pcm.length) {
-        NSLog(@"SLKS-WRITER: decode fail %@ (%@)", srcPath.lastPathComponent, msg ?: @"?");
+        SLLog(@"SLKS-WRITER: decode fail %@ (%@)", srcPath.lastPathComponent, msg ?: @"?");
         return nil;
     }
     double dur = 0;
     if (![self writeADTSFromPCM:pcm rate:16000 channels:1 toPath:tmp message:&msg duration:&dur]) {
-        NSLog(@"SLKS-WRITER: encode fail (%@)", msg ?: @"?");
+        SLLog(@"SLKS-WRITER: encode fail (%@)", msg ?: @"?");
         [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
         return nil;
     }
@@ -357,7 +358,7 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     if (!srcPath.length || !targetPath.length) return NO;
     if (![[NSFileManager defaultManager] fileExistsAtPath:srcPath]) return NO;
 
-    NSLog(@"SLKS-WRITER: target head=%@ ext=%@",
+    SLLog(@"SLKS-WRITER: target head=%@ ext=%@",
           [self headHexOfPath:targetPath], targetPath.pathExtension ?: @"(nil)");
 
     // 判定容器以「文件头」为准，扩展名只在文件还不存在/为空时兜底：
@@ -379,13 +380,13 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     SLKSParams srcParams = [self paramsFromADTSAtPath:targetPath];
     double rate = srcParams.valid ? srcParams.sampleRate : 16000;
     UInt32 channels = srcParams.valid ? srcParams.channels : 1;
-    NSLog(@"SLKS-WRITER: adts params rate=%.0f ch=%u profile=%u valid=%d",
+    SLLog(@"SLKS-WRITER: adts params rate=%.0f ch=%u profile=%u valid=%d",
           rate, (unsigned)channels, (unsigned)srcParams.profile, srcParams.valid ? 1 : 0);
 
     NSString *msg = nil;
     NSData *pcm = [self pcmFromFile:srcPath rate:rate channels:channels message:&msg];
     if (!pcm.length) {
-        NSLog(@"SLKS-WRITER: decode fail (%@)，放弃替换，保留原声", msg ?: @"?");
+        SLLog(@"SLKS-WRITER: decode fail (%@)，放弃替换，保留原声", msg ?: @"?");
         return NO;
     }
 
@@ -393,7 +394,7 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
     double dur = 0;
     if (![self writeADTSFromPCM:pcm rate:rate channels:channels toPath:tmp message:&msg duration:&dur]) {
-        NSLog(@"SLKS-WRITER: encode fail (%@)，放弃替换，保留原声", msg ?: @"?");
+        SLLog(@"SLKS-WRITER: encode fail (%@)，放弃替换，保留原声", msg ?: @"?");
         [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
         return NO;
     }
@@ -401,10 +402,10 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     // 回验：系统解码器读不出东西就绝不写回去
     double check = [self decodableDurationAtPath:tmp];
     NSData *adts = [NSData dataWithContentsOfFile:tmp];
-    NSLog(@"SLKS-WRITER: verify decode %.2fs / expect %.2fs / %lu bytes / head=%@",
+    SLLog(@"SLKS-WRITER: verify decode %.2fs / expect %.2fs / %lu bytes / head=%@",
           check, dur, (unsigned long)adts.length, [self headHexOfPath:tmp]);
     if (check < 0.2 || adts.length < 16) {
-        NSLog(@"SLKS-WRITER: 回验失败，放弃替换，保留原声");
+        SLLog(@"SLKS-WRITER: 回验失败，放弃替换，保留原声");
         [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
         return NO;
     }
