@@ -105,11 +105,14 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     if (head.length < 7) return p;
     const UInt8 *b = head.bytes;
     if (!(b[0] == 0xFF && (b[1] & 0xF0) == 0xF0)) return p;
-    int sfIdx = ((b[2] & 0x07) << 1) | ((b[3] >> 6) & 0x01);
-    int chan = ((b[2] & 0x01) << 2) | ((b[3] >> 4) & 0x03);
+    // ADTS 头位序（v0.1.8 修正）：byte2 = profile(2) | sf_index(4) | private(1) | chan 高位(1)
+    // byte3 高 2 位 = chan 低 2 位。v0.1.7 按「profile|sf|chan」硬算，把 0x5E 读成 7350Hz，
+    // AAC 编码器直接回 convnew 失败（日志里那条 7350 ch=1 就是它）。
+    int sfIdx = (b[2] >> 1) & 0x0F;
+    int chan = ((b[2] & 0x01) << 2) | ((b[3] >> 6) & 0x03);
     int profile = (b[2] >> 6) & 0x03;
     if (sfIdx < 0 || sfIdx > 12) return p;
-    if (chan <= 0 || chan > 2) chan = 1;
+    if (chan <= 0 || chan > 2) chan = 2;
     if (profile <= 0 || profile > 2) profile = 1;
     p.sampleRate = kSLKSRateTable[sfIdx];
     p.channels = (UInt32)chan;

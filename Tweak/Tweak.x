@@ -43,22 +43,32 @@ static void SLFloatPushResult(BOOL ok) {
 
 #pragma mark - 快捷合成（#tts 口令）与试听
 
-static void SLQuickTTSStart(NSString *text);
+static void SLQuickTTSCore(NSString *text, void (^onFail)(void));
 
-// 口令：#tts 文字#  →  合成 → 装填 → 弹试听卡片
+// 合成 → 装填 → 弹试听卡片
 void SLQuickTTSFromText(NSString *text) {
     if (!text.length) return;
-    SLQuickTTSStart(text);
+    SLQuickTTSCore(text, nil);
 }
 
-static void SLQuickTTSStart(NSString *text) {
+// 同上，但失败时把控制权交回调用方（口令场景用来把文字放回输入框、不发送）
+void SLQuickTTSFromTextWithRestore(NSString *text, void (^onFail)(void)) {
+    if (!text.length) { if (onFail) onFail(); return; }
+    SLQuickTTSCore(text, onFail);
+}
+
+static void SLQuickTTSCore(NSString *text, void (^onFail)(void)) {
     SLFloatPush(SLFloatStateSynthesizing);
     SLLog(@"CMD tts begin len=%lu text=%@", (unsigned long)text.length, text);
     [[SLPipeline shared] synthesizeMessageText:text completion:^(BOOL ok, NSString *outPath, double dur, NSString *message) {
         if (!ok || !outPath.length) {
             SLLog(@"CMD tts fail: %@", message ?: @"?");
             SLFloatPush(SLFloatStateIdle);
-            [AWECAUtils showToast:(message.length ? message : @"合成失败")];
+            if (onFail) {
+                onFail();
+            } else {
+                [AWECAUtils showToast:(message.length ? message : @"合成失败")];
+            }
             return;
         }
         SLLog(@"CMD tts ok %@ %.2fs", outPath.lastPathComponent, dur);
@@ -75,7 +85,7 @@ static void SLQuickTTSStart(NSString *text) {
                                         }
                                       onRetry:^{
                                             SLLog(@"CMD tts retry");
-                                            SLQuickTTSStart(text);
+                                            SLQuickTTSCore(text, nil);
                                         }];
     }];
 }
@@ -596,7 +606,7 @@ static void SLInstallAllSwizzles(void) {
         // v0.1.3：第一件事先落一行「我进来了」。
         // 以前这条日志排在所有装配之后，一旦前面某步抛异常，日志里连「dylib 有没有
         // 被加载」都看不出来，只能靠猜。
-        SLLog(@"==== 声临·快手版 v0.1.7 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.8 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。

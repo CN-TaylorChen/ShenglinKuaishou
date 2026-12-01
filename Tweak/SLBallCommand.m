@@ -16,6 +16,7 @@
 #import "SLEntry.h"
 #import "SLLog.h"
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 
 // v0.1.3：完整口令表。中文别名更好打，也不再需要用户记住英文拼写。
 static NSArray<NSString *> *SLBallTokens(void) {
@@ -72,37 +73,104 @@ static NSString *SLBallMatchToken(NSString *scan, NSRange *outRange) {
 }
 
 
-// v0.1.7：带文字的口令 —— #tts 文字  这类没法当「结尾 token」精确匹配，
-// 用「结束符 # 或 ; 或换行」收尾，命中后把整段口令（含正文）一起回删。
-//   #tts 你好#      合成「你好」，装填并弹试听
-//   #听 / #试听     只听槽位里现有那条
-static BOOL SLBallHandleTextCommand(id obj, NSString *raw, NSString *scan) {
-    NSArray<NSString *> *prefixes = @[@"#tts ", @"#语音 ", @"#合成 "];
-    for (NSString *pfx in prefixes) {
-        NSRange r = [scan rangeOfString:pfx options:(NSBackwardsSearch | NSCaseInsensitiveSearch)];
-        if (r.location == NSNotFound) continue;
-        // 正文必须已经「收尾」，否则用户还在打字
-        NSString *tail = [scan substringFromIndex:NSMaxRange(r)];
-        if (!([tail hasSuffix:@"#"] || [tail hasSuffix:@";"] || [tail hasSuffix:@"\n"])) return NO;
-        NSString *text = [tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (text.length) text = [text substringToIndex:text.length - 1];   // 去掉结束符
-        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSUInteger del = raw.length - r.location;
-        sSLBallBusy = YES;
-        @try {
-            if (!SLBallErase(obj, del)) {
-                if ([obj isKindOfClass:[UITextField class]]) ((UITextField *)obj).text = @"";
-                else if ([obj isKindOfClass:[UITextView class]]) ((UITextView *)obj).text = @"";
-            }
-            SLLog(@"SL-MOMO: #tts command textLen=%lu", (unsigned long)text.length);
-            if (text.length) SLQuickTTSFromText(text);
-        } @finally {
-            sSLBallBusy = NO;
-        }
-        return YES;
-    }
+// v0.1.8：口令跟陌陌版一致 —— 后缀不用加 #，点「发送」那一刻才合成。
+//   输入框里打「<口令词> 文字」，按发送 → 拦下来 → 合成 → 弹试听；
+//   合成失败就把文字原样放回输入框，这条不发出去。
+// 口令词可自定义（设置页「语音口令」，默认 #tts）。
+NSString *SLTTSCommandWord(void) {
+    NSString *w = [[NSUserDefaults standardUserDefaults] objectForKey:@"SLTTSCommandWord"];
+    if (!w.length) w = @"#tts";
+    return w;
+}
 
-    // #听 / #试听：结尾 token，直接试听槽位
+// 命中口令则返回要合成的文字，否则 nil
+static NSString *SLCommandText(NSString *raw) {
+    if (!raw.length) return nil;
+    NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
+    NSString *trim = [scan stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *word = SLTTSCommandWord();
+    if (trim.length < word.length + 1) return nil;
+    if (![[trim lowercaseString] hasPrefix:[word lowercaseString]]) return nil;
+    NSString *tail = [trim substringFromIndex:word.length];
+    tail = [tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while (tail.length && ([tail hasPrefix:@":"] || [tail hasPrefix:@"："])) {
+        tail = [[tail substringFromIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    return tail.length ? tail : nil;
+}
+
+// 按钮是不是「发送」：把自身和子视图里的文字都捞出来判一下，
+// 快手评论区那个发送键是自绘 view，光看 UIButton 标题拿不到。
+static NSString *SLViewTexts(UIView *v) {
+    NSMutableString *s = [NSMutableString string];
+    if ([v isKindOfClass:[UILabel class]]) [s appendFormat:@" %@", ((UILabel *)v).text ?: @""];
+    if ([v isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)v;
+        [s appendFormat:@" %@", ([b titleForState:UIControlStateNormal] ?: @"")];
+        [s appendFormat:@" %@", (b.currentTitle ?: @"")];
+    }
+    [s appendFormat:@" %@ %@", (v.accessibilityLabel ?: @""), (v.accessibilityIdentifier ?: @"")];
+    for (UIView *sub in v.subviews) [s appendString:SLViewTexts(sub)];
+    return s;
+}
+
+static BOOL SLLooksLikeSend(id sender) {
+    if (![sender isKindOfClass:[UIView class]]) return NO;
+    NSString *t = [[SLViewTexts((UIView *)sender) lowercaseString] copy];
+    if (!t.length) return NO;
+    return ([t containsString:@"发送"] || [t containsString:@"发布"] ||
+            [t containsString:@"send"] || [t containsString:@"post"]);
+}
+
+static __weak UIView *sSLLastInputView = nil;
+static IMP sSLOrigAppSend = NULL;
+static BOOL sSLSendingCommand = NO;
+
+static void SLWriteBackText(id input, NSString *text) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            if ([input isKindOfClass:[UITextField class]]) ((UITextField *)input).text = text;
+            else if ([input isKindOfClass:[UITextView class]]) ((UITextView *)input).text = text;
+            else if ([input respondsToSelector:@selector(setText:)]) [input setText:text];
+            else [input setValue:text forKey:@"text"];
+        } @catch (NSException *e) {
+            SLLog(@"SL-MOMO: 回填文字失败 %@", e.reason);
+        }
+    });
+}
+
+static BOOL hook_appSendAction(id self, SEL _cmd, SEL action, id target, id sender, id event) {
+    @try {
+        if (!sSLSendingCommand && sSLLastInputView && SLLooksLikeSend(sender)) {
+            NSString *raw = SLBallRawText(sSLLastInputView);
+            NSString *cmdText = SLCommandText(raw);
+            if (cmdText.length) {
+                id input = sSLLastInputView;
+                sSLSendingCommand = YES;
+                @try {
+                    if (!SLBallErase(input, raw.length)) SLWriteBackText(input, @"");
+                } @finally {
+                    sSLSendingCommand = NO;
+                }
+                SLLog(@"SL-MOMO: 发送拦截 -> 合成口令 len=%lu text=%@", (unsigned long)cmdText.length, cmdText);
+                SLQuickTTSFromTextWithRestore(cmdText, ^{
+                    SLLog(@"SL-MOMO: 合成失败，文字回填输入框，不发送");
+                    SLWriteBackText(input, raw);
+                });
+                return NO;   // 吞掉这次发送
+            }
+        }
+    } @catch (NSException *e) {
+        SLLog(@"SL-MOMO: 发送拦截异常 %@", e.reason);
+    }
+    if (sSLOrigAppSend) {
+        return ((BOOL (*)(id, SEL, SEL, id, id, id))sSLOrigAppSend)(self, _cmd, action, target, sender, event);
+    }
+    return NO;
+}
+
+// #听 / #试听：立刻试听槽位里那条（这条不涉及发送，就地触发最顺手）
+static BOOL SLBallHandleListenToken(id obj, NSString *raw, NSString *scan) {
     NSString *trim = [scan stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     for (NSString *t in @[@"#听", @"#试听"]) {
         if (![trim hasSuffix:t]) continue;
@@ -132,8 +200,9 @@ static void SLBallHandleChange(NSNotification *note) {
     NSString *raw = SLBallRawText(obj);
     if (!raw.length) return;
 
+    sSLLastInputView = ([obj isKindOfClass:[UIView class]] ? (UIView *)obj : nil);
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
-    if (SLBallHandleTextCommand(obj, raw, scan)) return;
+    if (SLBallHandleListenToken(obj, raw, scan)) return;
     NSRange r = NSMakeRange(NSNotFound, 0);
     NSString *token = SLBallMatchToken(scan, &r);
     if (!token) return;
@@ -178,6 +247,18 @@ void SLBallCommandStart(void) {
                                 SLLog(@"#ball 处理异常: %@", e.reason);
                             }
                         }];
+        }
+        // 发送拦截：UIApplication sendAction:to:from:forEvent: 是所有控件点击的总入口
+        @try {
+            SEL sendSel = @selector(sendAction:to:from:forEvent:);
+            Method m = class_getInstanceMethod([UIApplication class], sendSel);
+            if (m) {
+                sSLOrigAppSend = method_getImplementation(m);
+                method_setImplementation(m, (IMP)hook_appSendAction);
+                SLLog(@"SL-MOMO: 发送拦截已挂");
+            }
+        } @catch (NSException *e) {
+            SLLog(@"SL-MOMO: 发送拦截装配失败 %@", e.reason);
         }
         SLLog(@"SL-MOMO: #ball command ready");
     });

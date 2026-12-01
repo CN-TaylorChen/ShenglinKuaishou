@@ -246,7 +246,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     // 音色与合成：评论开关 + 私聊开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 文本转语音 + 语音包
     if (section == 0) return 10;
     if (section == 1) return 1;   // 主页外观：主页伪装
-    if (section == 2) return 3;   // 其它：悬浮球图标 + API 凭证 + 运行日志
+    if (section == 2) return 4;   // 其它：悬浮球图标 + API 凭证 + 运行日志 + 语音口令
     return 0;
 }
 
@@ -423,8 +423,25 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        cell.textLabel.text = @"运行日志";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if (ip.row == 2) {
+            cell.textLabel.text = @"运行日志";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        // v0.1.8：口令词可自定义（默认 #tts）。输入框里打「<口令词> 文字」，点发送才合成。
+        cell.textLabel.text = @"语音口令";
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 132, 32)];
+        tf.text = SLTTSCommandWord();
+        tf.placeholder = @"#tts";
+        tf.textAlignment = NSTextAlignmentRight;
+        tf.font = [UIFont systemFontOfSize:15];
+        tf.returnKeyType = UIReturnKeyDone;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        [tf addTarget:self action:@selector(sl_commandWordChanged:) forControlEvents:UIControlEventEditingChanged];
+        cell.accessoryView = tf;
         return cell;
     }
 
@@ -624,6 +641,15 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     [mgr saveConfig];
     [self.tableView reloadData];
     [AWECAUtils showToast:[NSString stringWithFormat:@"%@已回到 1.00x", SLRatioTitle(kind)] duration:1.4];
+}
+
+- (void)sl_commandWordChanged:(UITextField *)tf {
+    NSString *w = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (w.length) [d setObject:w forKey:@"SLTTSCommandWord"];
+    else [d removeObjectForKey:@"SLTTSCommandWord"];
+    [d synchronize];
+    SLLog(@"SETTINGS 语音口令 -> %@", w.length ? w : @"（默认 #tts）");
 }
 
 - (void)sl_powerChanged:(UISwitch *)sw {
