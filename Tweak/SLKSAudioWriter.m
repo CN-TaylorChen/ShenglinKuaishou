@@ -386,38 +386,54 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     SLLog(@"SLKS-WRITER: adts params rate=%.0f ch=%u profile=%u valid=%d",
           rate, (unsigned)channels, (unsigned)srcParams.profile, srcParams.valid ? 1 : 0);
 
-    NSString *msg = nil;
-    NSData *pcm = [self pcmFromFile:srcPath rate:rate channels:channels message:&msg];
-    if (!pcm.length) {
-        SLLog(@"SLKS-WRITER: decode fail (%@)，放弃替换，保留原声", msg ?: @"?");
-        return NO;
-    }
-
+    // 逐组参数重试：编码器对某些采样率/声道组合是直接拒的（日志里 convnew 错误就是这么来的），
+    // 所以不能一把梭，按「原参数 → 44.1k / 22.05k / 16k + 单声道」往下退，哪组能编出可播的 ADTS 就用哪组。
+    NSArray *cands = @[@[@(rate), @(channels)],
+                       @[@(rate), @1],
+                       @[@(44100), @(channels)],
+                       @[@(44100), @1],
+                       @[@(22050), @1],
+                       @[@(16000), @1]];
+    NSData *good = nil;
+    double goodDur = 0;
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"slks_writeback.aac"];
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-    double dur = 0;
-    if (![self writeADTSFromPCM:pcm rate:rate channels:channels toPath:tmp message:&msg duration:&dur]) {
-        SLLog(@"SLKS-WRITER: encode fail (%@)，放弃替换，保留原声", msg ?: @"?");
+    for (NSArray *c in cands) {
+        double r = [c[0] doubleValue];
+        UInt32 ch = (UInt32)[c[1] unsignedIntegerValue];
+        NSString *msg = nil;
+        NSData *pcm = [self pcmFromFile:srcPath rate:r channels:ch message:&msg];
+        if (!pcm.length) {
+            SLLog(@"SLKS-WRITER: 尝试 %.0f/%u 解码失败 %@", r, (unsigned)ch, msg ?: @"?");
+            continue;
+        }
         [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+        double d = 0;
+        if (![self writeADTSFromPCM:pcm rate:r channels:ch toPath:tmp message:&msg duration:&d]) {
+            SLLog(@"SLKS-WRITER: 尝试 %.0f/%u 编码失败 %@", r, (unsigned)ch, msg ?: @"?");
+            continue;
+        }
+        // 回验：系统解码器读不出东西就绝不用这组
+        double check = [self decodableDurationAtPath:tmp];
+        NSData *adts = [NSData dataWithContentsOfFile:tmp];
+        SLLog(@"SLKS-WRITER: 尝试 %.0f/%u -> %luB 回验 %.2fs / %.2fs",
+              r, (unsigned)ch, (unsigned long)adts.length, check, d);
+        if (check >= 0.2 && adts.length > 16) {
+            good = adts;
+            goodDur = check;
+            break;
+        }
+        SLLog(@"SLKS-WRITER: 尝试 %.0f/%u 回验不足，换参数", r, (unsigned)ch);
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    if (!good.length) {
+        SLLog(@"SLKS-WRITER: 所有参数组合都编不出可播的 ADTS，放弃替换，保留原声");
         return NO;
     }
 
-    // 回验：系统解码器读不出东西就绝不写回去
-    double check = [self decodableDurationAtPath:tmp];
-    NSData *adts = [NSData dataWithContentsOfFile:tmp];
-    SLLog(@"SLKS-WRITER: verify decode %.2fs / expect %.2fs / %lu bytes / head=%@",
-          check, dur, (unsigned long)adts.length, [self headHexOfPath:tmp]);
-    if (check < 0.2 || adts.length < 16) {
-        SLLog(@"SLKS-WRITER: 回验失败，放弃替换，保留原声");
-        [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-        return NO;
-    }
-
-    BOOL ok = [self overwritePath:targetPath withData:adts];
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    BOOL ok = [self overwritePath:targetPath withData:good];
     if (ok) {
-        if (durOut) *durOut = check;
-        if (lenOut) *lenOut = adts.length;
+        if (durOut) *durOut = goodDur;
+        if (lenOut) *lenOut = good.length;
     }
     return ok;
 }
