@@ -1,13 +1,17 @@
 // SLKSAudioWriter —— 快手语音文件写回器
 // CN-TaylorChen | github.com/CN-TaylorChen
+//
+// 快手（KMP 录音器）落盘的是 ADTS 裸流 .aac，声临合成的是 m4a（MP4 容器）。
+// 把 m4a 字节塞进 .aac 路径，快手解不出帧 —— 「replace ok 但发出去还是原声」；
+// 手搓 ADTS 头又容易写坏 —— 「点开就显示出错了，听不了」。
+//
+// v0.1.6 改走 AudioToolbox 的 AudioFile(kAudioFileAAC_ADTSType)：ADTS 头交给系统拼，
+// 我们只做 解码 → 重采样 → AAC 编码 → 把包丢给 AudioFile。
+// 写完必用系统解码器回验一遍，验不过就不动原文件（宁可发原声，也不发打不开的文件）。
 
 #import "SLKSAudioWriter.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
-
-static const UInt32 kSLKSRate = 16000;
-static const UInt32 kSLKSChannels = 1;
-static const UInt32 kSLKSBitrate = 48000;
 
 typedef struct {
     const UInt8 *pcm;
@@ -15,16 +19,26 @@ typedef struct {
     UInt32 pos;
 } SLKSFeed;
 
-static AudioStreamBasicDescription SLPCM16kDesc(void) {
+typedef struct {
+    double sampleRate;
+    UInt32 channels;
+    UInt32 profile;   // ADTS profile 字段（AAC-LC = 1）
+    BOOL valid;
+} SLKSParams;
+
+static const double kSLKSRateTable[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                          22050, 16000, 12000, 11025, 8000, 7350};
+
+static AudioStreamBasicDescription SLKSPCMDesc(double rate, UInt32 channels) {
     AudioStreamBasicDescription d;
     memset(&d, 0, sizeof(d));
-    d.mSampleRate = kSLKSRate;
+    d.mSampleRate = rate;
     d.mFormatID = kAudioFormatLinearPCM;
     d.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-    d.mChannelsPerFrame = kSLKSChannels;
+    d.mChannelsPerFrame = channels;
     d.mBitsPerChannel = 16;
-    d.mBytesPerFrame = 2 * kSLKSChannels;
-    d.mBytesPerPacket = 2 * kSLKSChannels;
+    d.mBytesPerFrame = 2 * channels;
+    d.mBytesPerPacket = 2 * channels;
     d.mFramesPerPacket = 1;
     return d;
 }
@@ -41,7 +55,7 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     UInt32 avail = s->totalFrames - s->pos;
     UInt32 give = want < avail ? want : avail;
     ioData->mNumberBuffers = 1;
-    ioData->mBuffers[0].mNumberChannels = kSLKSChannels;
+    ioData->mBuffers[0].mNumberChannels = 1;
     ioData->mBuffers[0].mDataByteSize = give * 2;
     ioData->mBuffers[0].mData = (void *)(s->pcm + s->pos * 2);
     s->pos += give;
@@ -50,21 +64,9 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     return noErr;
 }
 
-// ADTS 头：MPEG-4 / AAC-LC / 16kHz / mono
-static void SLKSAppendADTSHeader(NSMutableData *out, UInt32 payloadLen) {
-    UInt32 frameLen = payloadLen + 7;
-    UInt8 h[7];
-    h[0] = 0xFF;
-    h[1] = 0xF1;                                        // MPEG-4, layer 00, 无 CRC
-    h[2] = (UInt8)(((2 - 1) << 6) | (8 << 2) | ((kSLKSChannels >> 2) & 0x01)); // profile=LC, sfIdx=8(16000)
-    h[3] = (UInt8)(((kSLKSChannels & 0x03) << 6) | ((frameLen >> 11) & 0x03));
-    h[4] = (UInt8)((frameLen >> 3) & 0xFF);
-    h[5] = (UInt8)(((frameLen & 0x07) << 5) | 0x1F);
-    h[6] = 0xFC;
-    [out appendBytes:h length:7];
-}
-
 @implementation SLKSAudioWriter
+
+#pragma mark - 容器嗅探
 
 + (BOOL)isADTSData:(NSData *)head {
     if (head.length < 2) return NO;
@@ -80,16 +82,54 @@ static void SLKSAppendADTSHeader(NSMutableData *out, UInt32 payloadLen) {
     return [self isADTSData:head];
 }
 
-#pragma mark - 解码成 16k 单声道 PCM
++ (NSString *)headHexOfPath:(NSString *)path {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return @"(nil)";
+    NSData *head = [fh readDataOfLength:8];
+    @try { [fh closeFile]; } @catch (NSException *e) {}
+    NSMutableString *s = [NSMutableString string];
+    const UInt8 *b = head.bytes;
+    for (NSUInteger i = 0; i < head.length; i++) [s appendFormat:@"%02X", b[i]];
+    return s.length ? s : @"(empty)";
+}
 
-+ (NSData *)pcm16kMonoFromFile:(NSString *)srcPath message:(NSString **)msg {
+// 从原文件 ADTS 头读采样率 / 声道 / profile，尽量用和快手一样的参数编码
++ (SLKSParams)paramsFromADTSAtPath:(NSString *)path {
+    SLKSParams p;
+    memset(&p, 0, sizeof(p));
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return p;
+    NSData *head = [fh readDataOfLength:7];
+    @try { [fh closeFile]; } @catch (NSException *e) {}
+    if (head.length < 7) return p;
+    const UInt8 *b = head.bytes;
+    if (!(b[0] == 0xFF && (b[1] & 0xF0) == 0xF0)) return p;
+    int sfIdx = ((b[2] & 0x07) << 1) | ((b[3] >> 6) & 0x01);
+    int chan = ((b[2] & 0x01) << 2) | ((b[3] >> 4) & 0x03);
+    int profile = (b[2] >> 6) & 0x03;
+    if (sfIdx < 0 || sfIdx > 12) return p;
+    if (chan <= 0 || chan > 2) chan = 1;
+    if (profile <= 0 || profile > 2) profile = 1;
+    p.sampleRate = kSLKSRateTable[sfIdx];
+    p.channels = (UInt32)chan;
+    p.profile = (UInt32)profile;
+    p.valid = YES;
+    return p;
+}
+
+#pragma mark - 解码成目标规格 PCM
+
++ (NSData *)pcmFromFile:(NSString *)srcPath
+                    rate:(double)rate
+                channels:(UInt32)channels
+                 message:(NSString **)msg {
     ExtAudioFileRef in = NULL;
     OSStatus st = ExtAudioFileOpenURL((__bridge CFURLRef)[NSURL fileURLWithPath:srcPath], &in);
     if (st != noErr || !in) {
         if (msg) *msg = [NSString stringWithFormat:@"open=%d", (int)st];
         return nil;
     }
-    AudioStreamBasicDescription client = SLPCM16kDesc();
+    AudioStreamBasicDescription client = SLKSPCMDesc(rate, channels);
     st = ExtAudioFileSetProperty(in, kExtAudioFileProperty_ClientDataFormat, sizeof(client), &client);
     if (st != noErr) {
         ExtAudioFileDispose(in);
@@ -98,18 +138,18 @@ static void SLKSAppendADTSHeader(NSMutableData *out, UInt32 payloadLen) {
     }
     NSMutableData *out = [NSMutableData data];
     UInt32 chunk = 4096;
-    UInt16 *buf = (UInt16 *)malloc(chunk * 2);
+    UInt16 *buf = (UInt16 *)malloc(chunk * 2 * channels);
     if (!buf) { ExtAudioFileDispose(in); if (msg) *msg = @"malloc"; return nil; }
     while (1) {
         AudioBufferList abl;
         abl.mNumberBuffers = 1;
-        abl.mBuffers[0].mNumberChannels = kSLKSChannels;
-        abl.mBuffers[0].mDataByteSize = chunk * 2;
+        abl.mBuffers[0].mNumberChannels = channels;
+        abl.mBuffers[0].mDataByteSize = chunk * 2 * channels;
         abl.mBuffers[0].mData = buf;
         UInt32 frames = chunk;
         st = ExtAudioFileRead(in, &frames, &abl);
         if (st != noErr || frames == 0) break;
-        [out appendBytes:buf length:frames * 2];
+        [out appendBytes:buf length:frames * 2 * channels];
     }
     free(buf);
     ExtAudioFileDispose(in);
@@ -117,90 +157,169 @@ static void SLKSAppendADTSHeader(NSMutableData *out, UInt32 payloadLen) {
     return out;
 }
 
-#pragma mark - 编码 ADTS
+#pragma mark - 编码并写 ADTS（头交给系统）
 
-+ (NSData *)adtsDataFromPCM:(NSData *)pcm message:(NSString **)msg {
-    AudioStreamBasicDescription inDesc = SLPCM16kDesc();
++ (BOOL)writeADTSFromPCM:(NSData *)pcm
+                     rate:(double)rate
+                 channels:(UInt32)channels
+                   toPath:(NSString *)outPath
+                  message:(NSString **)msg
+                 duration:(double *)durOut {
+    AudioStreamBasicDescription inDesc = SLKSPCMDesc(rate, channels);
     AudioStreamBasicDescription outDesc;
     memset(&outDesc, 0, sizeof(outDesc));
     outDesc.mFormatID = kAudioFormatMPEG4AAC;
-    outDesc.mSampleRate = kSLKSRate;
-    outDesc.mChannelsPerFrame = kSLKSChannels;
-    outDesc.mFramesPerPacket = 1024;
+    outDesc.mSampleRate = rate;
+    outDesc.mChannelsPerFrame = channels;
 
     AudioConverterRef conv = NULL;
     OSStatus st = AudioConverterNew(&inDesc, &outDesc, &conv);
     if (st != noErr || !conv) {
         if (msg) *msg = [NSString stringWithFormat:@"convnew=%d", (int)st];
-        return nil;
+        return NO;
     }
-    UInt32 bitrate = kSLKSBitrate;
+    UInt32 bitrate = channels > 1 ? 96000 : (rate >= 32000 ? 64000 : 48000);
     AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate);
-    UInt32 quality = 64;
-    AudioConverterSetProperty(conv, kAudioConverterCodecQuality, sizeof(quality), &quality);
+
+    // 取编码器实际输出格式（mFramesPerPacket 等由系统填），AudioFile 建 ADTS 时要用
+    AudioStreamBasicDescription actual;
+    memset(&actual, 0, sizeof(actual));
+    UInt32 asz = sizeof(actual);
+    st = AudioConverterGetProperty(conv, kAudioConverterCurrentOutputStreamDescription, &asz, &actual);
+    if (st != noErr) {
+        AudioConverterDispose(conv);
+        if (msg) *msg = [NSString stringWithFormat:@"outdesc=%d", (int)st];
+        return NO;
+    }
+
+    AudioFileID fileID = NULL;
+    st = AudioFileCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:outPath],
+                               kAudioFileAAC_ADTSType, &actual,
+                               kAudioFileFlags_EraseFile, &fileID);
+    if (st != noErr || !fileID) {
+        AudioConverterDispose(conv);
+        if (msg) *msg = [NSString stringWithFormat:@"create=%d", (int)st];
+        return NO;
+    }
 
     SLKSFeed feed;
     feed.pcm = (const UInt8 *)pcm.bytes;
-    feed.totalFrames = (UInt32)(pcm.length / 2);
+    feed.totalFrames = (UInt32)(pcm.length / (2 * channels));
     feed.pos = 0;
 
     const UInt32 maxPackets = 32;
     const UInt32 bufSize = 1024 * maxPackets;
-    NSMutableData *out = [NSMutableData data];
+    UInt8 *outBuf = (UInt8 *)malloc(bufSize);
     AudioStreamPacketDescription *descs =
         (AudioStreamPacketDescription *)malloc(sizeof(AudioStreamPacketDescription) * maxPackets);
-    UInt8 *outBuf = (UInt8 *)malloc(bufSize);
-    if (!descs || !outBuf) {
-        if (descs) free(descs);
-        if (outBuf) free(outBuf);
-        AudioConverterDispose(conv);
-        if (msg) *msg = @"malloc";
-        return nil;
-    }
-    while (1) {
+    BOOL ok = (outBuf && descs);
+    SInt64 packetIndex = 0;
+
+    while (ok) {
         AudioBufferList abl;
         abl.mNumberBuffers = 1;
-        abl.mBuffers[0].mNumberChannels = kSLKSChannels;
+        abl.mBuffers[0].mNumberChannels = channels;
         abl.mBuffers[0].mDataByteSize = bufSize;
         abl.mBuffers[0].mData = outBuf;
         UInt32 packets = maxPackets;
         st = AudioConverterFillComplexBuffer(conv, SLKSFeedProc, &feed, &packets, &abl, descs);
         if (packets == 0) break;
         for (UInt32 i = 0; i < packets; i++) {
-            UInt32 off = descs[i].mStartOffset >= 0 ? (UInt32)descs[i].mStartOffset : 0;
+            UInt32 off = descs[i].mStartOffset > 0 ? (UInt32)descs[i].mStartOffset : 0;
             UInt32 len = descs[i].mDataByteSize;
             if (!len || off + len > bufSize) continue;
-            SLKSAppendADTSHeader(out, len);
-            [out appendBytes:(outBuf + off) length:len];
+            AudioStreamPacketDescription pd;
+            pd.mStartOffset = 0;
+            pd.mVariableFramesInPacket = 0;
+            pd.mDataByteSize = len;
+            UInt32 onePacket = 1;
+            // 参数顺序是 inStartingPacket 在前、ioNumPackets 在后，别写反
+            OSStatus w = AudioFileWritePackets(fileID, false, (UInt32)len, &pd, packetIndex, &onePacket, outBuf + off);
+            if (w != noErr) {
+                ok = NO;
+                if (msg) *msg = [NSString stringWithFormat:@"write=%d", (int)w];
+                break;
+            }
+            packetIndex += 1;
         }
-        // 输入读尽后 FillComplexBuffer 常带一个非 0 状态返回，但 packets 已填好，收尾即可
-        if (st != noErr) break;
+        if (st != noErr) break;   // 输入读尽会带状态返回，包已写完，正常收尾
     }
-    free(descs);
-    free(outBuf);
+
+    if (descs) free(descs);
+    if (outBuf) free(outBuf);
     AudioConverterDispose(conv);
-    if (out.length <= 7) { if (msg) *msg = @"no-packet"; return nil; }
-    return out;
+    // ADTS 头由 AudioFile 维护，必须正常 Close 收尾
+    OSStatus cs = AudioFileClose(fileID);
+    if (cs != noErr && ok) {
+        ok = NO;
+        if (msg) *msg = [NSString stringWithFormat:@"close=%d", (int)cs];
+    }
+    if (ok && durOut) {
+        *durOut = (double)feed.totalFrames / rate;
+    }
+    return ok;
 }
+
+#pragma mark - 回验
+
+/// 用系统解码器把写出来的文件读一遍：读得出数据才算「播得出来」
++ (double)decodableDurationAtPath:(NSString *)path {
+    ExtAudioFileRef in = NULL;
+    if (ExtAudioFileOpenURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &in) != noErr || !in) {
+        return 0;
+    }
+    AudioStreamBasicDescription fileFmt;
+    UInt32 sz = sizeof(fileFmt);
+    double rate = 16000;
+    if (ExtAudioFileGetProperty(in, kExtAudioFileProperty_FileDataFormat, &sz, &fileFmt) == noErr && fileFmt.mSampleRate > 0) {
+        rate = fileFmt.mSampleRate;
+    }
+    AudioStreamBasicDescription client = SLKSPCMDesc(rate, 1);
+    if (ExtAudioFileSetProperty(in, kExtAudioFileProperty_ClientDataFormat, sizeof(client), &client) != noErr) {
+        ExtAudioFileDispose(in);
+        return 0;
+    }
+    UInt32 chunk = 2048;
+    UInt16 *buf = (UInt16 *)malloc(chunk * 2);
+    if (!buf) { ExtAudioFileDispose(in); return 0; }
+    UInt32 total = 0;
+    while (1) {
+        AudioBufferList abl;
+        abl.mNumberBuffers = 1;
+        abl.mBuffers[0].mNumberChannels = 1;
+        abl.mBuffers[0].mDataByteSize = chunk * 2;
+        abl.mBuffers[0].mData = buf;
+        UInt32 frames = chunk;
+        if (ExtAudioFileRead(in, &frames, &abl) != noErr || frames == 0) break;
+        total += frames;
+    }
+    free(buf);
+    ExtAudioFileDispose(in);
+    return total ? (double)total / rate : 0;
+}
+
+#pragma mark - 对外
 
 + (NSData *)adtsDataFromFile:(NSString *)srcPath duration:(double *)durOut {
     if (!srcPath.length || ![[NSFileManager defaultManager] fileExistsAtPath:srcPath]) return nil;
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"slks_writeback.aac"];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
     NSString *msg = nil;
-    NSData *pcm = [self pcm16kMonoFromFile:srcPath message:&msg];
+    NSData *pcm = [self pcmFromFile:srcPath rate:16000 channels:1 message:&msg];
     if (!pcm.length) {
         NSLog(@"SLKS-WRITER: decode fail %@ (%@)", srcPath.lastPathComponent, msg ?: @"?");
         return nil;
     }
-    NSData *adts = [self adtsDataFromPCM:pcm message:&msg];
-    if (!adts.length) {
+    double dur = 0;
+    if (![self writeADTSFromPCM:pcm rate:16000 channels:1 toPath:tmp message:&msg duration:&dur]) {
         NSLog(@"SLKS-WRITER: encode fail (%@)", msg ?: @"?");
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
         return nil;
     }
-    double dur = [self durationOfADTSData:adts];
+    NSData *data = [NSData dataWithContentsOfFile:tmp];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
     if (durOut) *durOut = dur;
-    NSLog(@"SLKS-WRITER: %@ -> adts %lu bytes %.2fs",
-          srcPath.lastPathComponent, (unsigned long)adts.length, dur);
-    return adts;
+    return data;
 }
 
 + (double)durationOfADTSData:(NSData *)data {
@@ -215,10 +334,8 @@ static void SLKSAppendADTSHeader(NSMutableData *out, UInt32 payloadLen) {
         frames += 1024;
         i += len;
     }
-    return frames ? (double)frames / (double)kSLKSRate : 0;
+    return frames ? (double)frames / 16000.0 : 0;
 }
-
-#pragma mark - 写回
 
 + (BOOL)overwritePath:(NSString *)targetPath withData:(NSData *)data {
     if (!targetPath.length || !data.length) return NO;
@@ -240,28 +357,64 @@ static void SLKSAppendADTSHeader(NSMutableData *out, UInt32 payloadLen) {
     if (!srcPath.length || !targetPath.length) return NO;
     if (![[NSFileManager defaultManager] fileExistsAtPath:srcPath]) return NO;
 
-    BOOL targetADTS = [self isADTSFileAtPath:targetPath]
-        || [targetPath.pathExtension.lowercaseString isEqualToString:@"aac"];
+    NSLog(@"SLKS-WRITER: target head=%@ ext=%@",
+          [self headHexOfPath:targetPath], targetPath.pathExtension ?: @"(nil)");
 
-    NSData *payload = nil;
+    // 判定容器以「文件头」为准，扩展名只在文件还不存在/为空时兜底：
+    // 万一快手的 .aac 里其实是 MP4 盒子，就该按 m4a 原样写，别硬转 ADTS。
+    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:targetPath];
+    BOOL targetADTS = exists ? [self isADTSFileAtPath:targetPath]
+                             : [targetPath.pathExtension.lowercaseString isEqualToString:@"aac"];
+
+    if (!targetADTS) {
+        // 同容器（m4a 之类）直接原样写，不做转码
+        NSData *raw = [NSData dataWithContentsOfFile:srcPath];
+        if (!raw.length) return NO;
+        BOOL ok = [self overwritePath:targetPath withData:raw];
+        if (lenOut) *lenOut = raw.length;
+        return ok;
+    }
+
+    // ADTS 目标：按原文件的采样率 / 声道重编，避免参数不一致被判坏
+    SLKSParams srcParams = [self paramsFromADTSAtPath:targetPath];
+    double rate = srcParams.valid ? srcParams.sampleRate : 16000;
+    UInt32 channels = srcParams.valid ? srcParams.channels : 1;
+    NSLog(@"SLKS-WRITER: adts params rate=%.0f ch=%u profile=%u valid=%d",
+          rate, (unsigned)channels, (unsigned)srcParams.profile, srcParams.valid ? 1 : 0);
+
+    NSString *msg = nil;
+    NSData *pcm = [self pcmFromFile:srcPath rate:rate channels:channels message:&msg];
+    if (!pcm.length) {
+        NSLog(@"SLKS-WRITER: decode fail (%@)，放弃替换，保留原声", msg ?: @"?");
+        return NO;
+    }
+
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"slks_writeback.aac"];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
     double dur = 0;
-    if (targetADTS) {
-        payload = [self adtsDataFromFile:srcPath duration:&dur];
-        if (payload.length <= 7) {
-            NSLog(@"SLKS-WRITER: ADTS 转码失败，回退原始字节（快手可能判为坏文件）");
-            payload = nil;
-            dur = 0;
-        }
+    if (![self writeADTSFromPCM:pcm rate:rate channels:channels toPath:tmp message:&msg duration:&dur]) {
+        NSLog(@"SLKS-WRITER: encode fail (%@)，放弃替换，保留原声", msg ?: @"?");
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+        return NO;
     }
-    if (!payload) {
-        payload = [NSData dataWithContentsOfFile:srcPath];
-        if (!payload.length) return NO;
-        // 目标本身就是 m4a/mp3 时原样写；若目标其实是别的容器，这里由快手自行嗅探
-        if (targetADTS) dur = 0;
+
+    // 回验：系统解码器读不出东西就绝不写回去
+    double check = [self decodableDurationAtPath:tmp];
+    NSData *adts = [NSData dataWithContentsOfFile:tmp];
+    NSLog(@"SLKS-WRITER: verify decode %.2fs / expect %.2fs / %lu bytes / head=%@",
+          check, dur, (unsigned long)adts.length, [self headHexOfPath:tmp]);
+    if (check < 0.2 || adts.length < 16) {
+        NSLog(@"SLKS-WRITER: 回验失败，放弃替换，保留原声");
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+        return NO;
     }
-    BOOL ok = [self overwritePath:targetPath withData:payload];
-    if (lenOut) *lenOut = payload.length;
-    if (durOut) *durOut = dur;
+
+    BOOL ok = [self overwritePath:targetPath withData:adts];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    if (ok) {
+        if (durOut) *durOut = check;
+        if (lenOut) *lenOut = adts.length;
+    }
     return ok;
 }
 
