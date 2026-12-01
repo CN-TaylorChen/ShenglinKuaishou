@@ -429,20 +429,10 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        // v0.1.8：口令词可自定义（默认 #tts）。输入框里打「<口令词> 文字」，点发送才合成。
-        cell.textLabel.text = @"语音口令";
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 132, 32)];
-        tf.text = SLTTSCommandWord();
-        tf.placeholder = @"#tts";
-        tf.textAlignment = NSTextAlignmentRight;
-        tf.font = [UIFont systemFontOfSize:15];
-        tf.returnKeyType = UIReturnKeyDone;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-        [tf addTarget:self action:@selector(sl_commandWordChanged:) forControlEvents:UIControlEventEditingChanged];
-        cell.accessoryView = tf;
+        // v0.1.10：照陌陌版做成「合成口令」一行，右侧显示当前词，点进去改（默认 #tts）
+        cell.textLabel.text = @"合成口令";
+        cell.detailTextLabel.text = SLTTSCommandWord();
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
 
@@ -492,6 +482,10 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     }
 
     if (ip.section == 2) {                                  // 其它
+        if (ip.row == 3) {                                  // 合成口令
+            [self sl_editCommandWord];
+            return;
+        }
         if (ip.row == 0) {                                  // 悬浮球图标
             [self.navigationController pushViewController:[[SLFloatIconController alloc] init] animated:YES];
             return;
@@ -644,13 +638,31 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     [AWECAUtils showToast:[NSString stringWithFormat:@"%@已回到 1.00x", SLRatioTitle(kind)] duration:1.4];
 }
 
-- (void)sl_commandWordChanged:(UITextField *)tf {
-    NSString *w = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    if (w.length) [d setObject:w forKey:@"SLTTSCommandWord"];
-    else [d removeObjectForKey:@"SLTTSCommandWord"];
-    [d synchronize];
-    SLLog(@"SETTINGS 语音口令 -> %@", w.length ? w : @"（默认 #tts）");
+- (void)sl_editCommandWord {
+    NSString *cur = SLTTSCommandWord();
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"合成口令"
+                                                               message:@"在输入框打「口令词 文字」再点发送，会合成语音并弹试听。"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = cur;
+        tf.placeholder = @"#tts";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UITextField *tf = ac.textFields.firstObject;
+        NSString *w = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        if (w.length) [d setObject:w forKey:@"SLTTSCommandWord"];
+        else [d removeObjectForKey:@"SLTTSCommandWord"];
+        [d synchronize];
+        SLLog(@"SETTINGS 合成口令 -> %@", w.length ? w : @"（默认 #tts）");
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)sl_powerChanged:(UISwitch *)sw {

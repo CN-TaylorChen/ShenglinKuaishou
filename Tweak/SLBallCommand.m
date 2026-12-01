@@ -128,6 +128,21 @@ static BOOL SLLooksLikeSend(id sender) {
     return NO;
 }
 
+// 发送键常常是输入条里一个没有文字的图标：命中点落在输入框同一行、且在它右侧，
+// 又不在输入框内部，就当成发送（只在命中口令时才会走到这里，误触面很小）
+static BOOL SLHitInInputBar(UIView *hit, UIView *input) {
+    if (!hit || !input || hit == input) return NO;
+    if ([hit isDescendantOfView:input]) return NO;
+    UIView *anc = input.superview;
+    for (int i = 0; i < 3 && anc; i++, anc = anc.superview) {
+        if (![hit isDescendantOfView:anc]) continue;
+        CGRect hr = [hit convertRect:hit.bounds toView:nil];
+        CGRect ir = [input convertRect:input.bounds toView:nil];
+        if (CGRectGetMidX(hr) >= CGRectGetMinX(ir) - 8) return YES;
+    }
+    return NO;
+}
+
 static BOOL SLLooksLikeSendClass(id sender) {
     if (![sender isKindOfClass:[UIView class]]) return NO;
     UIView *v = (UIView *)sender;
@@ -191,7 +206,8 @@ static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
                     CGPoint p = [t locationInView:w];
                     UIView *hit = [w hitTest:p withEvent:event];
                     if (!hit) continue;
-                    BOOL sendish = SLLooksLikeSend(hit) || SLLooksLikeSendClass(hit);
+                    BOOL sendish = SLLooksLikeSend(hit) || SLLooksLikeSendClass(hit) ||
+                                   SLHitInInputBar(hit, sSLLastInputView);
                     SLLog(@"SL-MOMO: tap hit=%@ sendish=%d texts=%@",
                           NSStringFromClass([hit class]), sendish ? 1 : 0,
                           [(SLViewTexts(hit) ?: @"") stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
@@ -205,6 +221,28 @@ static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
         SLLog(@"SL-MOMO: sendEvent 异常 %@", e.reason);
     }
     if (sSLOrigAppSendEvent) ((void (*)(id, SEL, UIEvent *))sSLOrigAppSendEvent)(self, _cmd, event);
+}
+
+static IMP sSLOrigCtlSend = NULL;
+
+// UIControl 自己的 sendAction:to:forEvent: —— UIButton 系的按钮走这条，不经过 UIApplication
+static BOOL hook_ctlSendAction(id self, SEL _cmd, SEL action, id target, UIEvent *event) {
+    @try {
+        if (sSLLastInputView && !sSLSendingCommand) {
+            NSString *raw = SLBallRawText(sSLLastInputView);
+            if (SLCommandText(raw).length) {
+                UIView *v = [self isKindOfClass:[UIView class]] ? (UIView *)self : nil;
+                BOOL sendish = SLLooksLikeSend(v) || SLLooksLikeSendClass(v) || SLHitInInputBar(v, sSLLastInputView);
+                SLLog(@"SL-MOMO: ctlSend cls=%@ sel=%@ sendish=%d", NSStringFromClass([self class]),
+                      NSStringFromSelector(action), sendish ? 1 : 0);
+                if (sendish && SLTakeOverCommand(sSLLastInputView, raw)) return NO;
+            }
+        }
+    } @catch (NSException *e) {
+        SLLog(@"SL-MOMO: ctlSend 异常 %@", e.reason);
+    }
+    if (sSLOrigCtlSend) return ((BOOL (*)(id, SEL, SEL, id, UIEvent *))sSLOrigCtlSend)(self, _cmd, action, target, event);
+    return NO;
 }
 
 static BOOL hook_appSendAction(id self, SEL _cmd, SEL action, id target, id sender, id event) {
@@ -316,6 +354,13 @@ void SLBallCommandStart(void) {
                 method_setImplementation(m, (IMP)hook_appSendAction);
                 SLLog(@"SL-MOMO: 发送拦截已挂 (sendAction)");
             }
+            SEL ctlSel = @selector(sendAction:to:forEvent:);
+            Method cm = class_getInstanceMethod([UIControl class], ctlSel);
+            if (cm) {
+                sSLOrigCtlSend = method_getImplementation(cm);
+                method_setImplementation(cm, (IMP)hook_ctlSendAction);
+                SLLog(@"SL-MOMO: 发送拦截已挂 (UIControl)");
+            }
             SEL evSel = @selector(sendEvent:);
             Method em = class_getInstanceMethod([UIApplication class], evSel);
             if (em) {
@@ -326,6 +371,7 @@ void SLBallCommandStart(void) {
         } @catch (NSException *e) {
             SLLog(@"SL-MOMO: 发送拦截装配失败 %@", e.reason);
         }
+        SLLog(@"SL-MOMO: 当前口令词=%@", SLTTSCommandWord());
         SLLog(@"SL-MOMO: #ball command ready");
     });
 }

@@ -293,17 +293,65 @@ static Class sAttachmentClass = Nil;
 // v0.1.5：快手语音消息的秒数来自「用户录了多久」，文件被换成 1 秒的合成音后
 // 秒数仍是 5 秒 —— 播放只响 1 秒、上传按 5 秒校验，都像「没换」。
 // 拿到写回后的真实时长就改这个字段。
+// v0.1.10：快手语音气泡的秒数显示 0，说明这个字段多半是「毫秒」而不是秒。
+// 原来一律写秒，双声道修好后音频是 1.3s，写进去 1.3 被当成 1 毫秒 → 显示 0 秒。
+// 现在按「原值量级」判单位：原值比秒大两个数量级就是毫秒。
+static NSMutableSet *sSLInfoDumped = nil;
+
+static void SLDumpVoiceInfoOnce(id info) {
+    if (!info) return;
+    if (!sSLInfoDumped) sSLInfoDumped = [NSMutableSet set];
+    NSString *cn = NSStringFromClass([info class]);
+    if ([sSLInfoDumped containsObject:cn]) return;
+    [sSLInfoDumped addObject:cn];
+    NSMutableString *body = [NSMutableString string];
+    Class cls = [info class];
+    unsigned int n = 0;
+    Ivar *ivars = class_copyIvarList(cls, &n);
+    for (unsigned int i = 0; i < n && i < 40; i++) {
+        const char *nm = ivar_getName(ivars[i]);
+        if (!nm) continue;
+        NSString *key = [NSString stringWithUTF8String:nm];
+        id v = nil;
+        @try { v = [info valueForKey:key]; } @catch (NSException *e) { v = nil; }
+        [body appendFormat:@" %@=%@", key, v ?: @"(nil)"];
+    }
+    if (ivars) free(ivars);
+    SLLog(@"VOICE-INFO %@ %@", cn, body);
+}
+
 static void AWECAFixVoiceInfoDuration(id info, double dur) {
     if (!info || dur <= 0.2) return;
-    NSArray *keys = @[@"duration", @"voiceDuration", @"durationInSeconds", @"durationMs", @"audioDuration"];
+    SLDumpVoiceInfoOnce(info);
+    NSArray *keys = @[@"duration", @"voiceDuration", @"durationInSeconds", @"durationMs",
+                      @"durationInMs", @"audioDuration", @"voiceTime", @"timeLength",
+                      @"voiceLength", @"seconds", @"voiceInfoDuration"];
     for (NSString *k in keys) {
         @try {
             id cur = [info valueForKey:k];
             if (!cur) continue;
-            double v = [k.lowercaseString hasSuffix:@"ms"] ? dur * 1000.0 : dur;
+            double orig = 0;
+            @try { orig = [cur doubleValue]; } @catch (NSException *e) { orig = 0; }
+            // 原值如果是毫秒级（例如录了 5 秒值 5000），按毫秒写，否则按秒写
+            double factor = (orig > dur * 5.0 && orig > 20.0) ? 1000.0 : 1.0;
+            double v = dur * factor;
+            // 整数型字段（NSInteger / int）就写整数，别塞 1300.5
+            NSString *type = @"?";
+            @try {
+                Ivar iv = class_getInstanceVariable([info class], [[@"_" stringByAppendingString:k] UTF8String]);
+                if (!iv) iv = class_getInstanceVariable([info class], [k UTF8String]);
+                if (iv) {
+                    const char *t = ivar_getTypeEncoding(iv);
+                    if (t) {
+                        type = [NSString stringWithUTF8String:t];
+                        if ((t[0] == 'q' || t[0] == 'Q' || t[0] == 'i' || t[0] == 'I' || t[0] == 'l')) {
+                            v = round(v);
+                        }
+                    }
+                }
+            } @catch (NSException *e) {}
             [info setValue:@(v) forKey:k];
-            SLLog(@"VOICE-DUR %@ -> %.3f", k, v);
-            return;
+            SLLog(@"VOICE-DUR %@ orig=%.2f factor=%.0f type=%@ -> %.0f", k, orig, factor, type, v);
         } @catch (NSException *e) {}
     }
 }
@@ -606,7 +654,7 @@ static void SLInstallAllSwizzles(void) {
         // v0.1.3：第一件事先落一行「我进来了」。
         // 以前这条日志排在所有装配之后，一旦前面某步抛异常，日志里连「dylib 有没有
         // 被加载」都看不出来，只能靠猜。
-        SLLog(@"==== 声临·快手版 v0.1.8 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.10 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
