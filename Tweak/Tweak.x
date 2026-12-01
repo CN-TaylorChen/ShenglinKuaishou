@@ -502,27 +502,48 @@ static void SLInstallAllSwizzles(void) {
 
 %ctor {
     @autoreleasepool {
-        [AWECAUtils ensureDirectoriesExist];
-        [AWECAAudioReplacer shared];
-        [AWECARecordEnhance shared];
-
-        // 冷启动早期先装一次；快手 Swift/KMP 类可能懒加载，
-        // 再在 didFinishLaunching 补一次（内部幂等，重复无害）。
-        SLInstallAllSwizzles();
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
-            object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ SLInstallAllSwizzles(); });
-        }];
-        AWECASetupCommentHeaderButton();
-
-        SLLog(@"==== 声临·快手版 loaded into %@ ====",
+        // v0.1.3：第一件事先落一行「我进来了」。
+        // 以前这条日志排在所有装配之后，一旦前面某步抛异常，日志里连「dylib 有没有
+        // 被加载」都看不出来，只能靠猜。
+        SLLog(@"==== 声临·快手版 v0.1.3 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
-        SLLog(@"log file = %@", [SLLog filePath] ?: @"(不可写)");
-        SLLog(@"bundle container = %@", [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]);
+
+        // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
+        // 独立浮窗不依赖 App 自己的窗口，所以这里早于任何 swizzle 是安全的。
         @try { SLStartEntryWatcher(); } @catch (NSException *e) {
             SLLog(@"悬浮球装配失败: %@", e);
         }
+
+        @try { [AWECAUtils ensureDirectoriesExist]; } @catch (NSException *e) {
+            SLLog(@"目录准备失败: %@", e);
+        }
+        @try { [AWECAAudioReplacer shared]; } @catch (NSException *e) {
+            SLLog(@"替换器初始化失败: %@", e);
+        }
+        @try { [AWECARecordEnhance shared]; } @catch (NSException *e) {
+            SLLog(@"录音增强初始化失败: %@", e);
+        }
+
+        // 冷启动早期先装一次；快手 Swift/KMP 类可能懒加载，
+        // 再在 didFinishLaunching 补一次（内部幂等，重复无害）。
+        @try { SLInstallAllSwizzles(); } @catch (NSException *e) {
+            SLLog(@"钩子装配失败: %@", e);
+        }
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+            object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try { SLInstallAllSwizzles(); } @catch (NSException *e) {
+                    SLLog(@"钩子补装失败: %@", e);
+                }
+            });
+        }];
+        @try { AWECASetupCommentHeaderButton(); } @catch (NSException *e) {
+            SLLog(@"评论顶栏按钮装配失败: %@", e);
+        }
+
+        SLLog(@"log file = %@", [SLLog filePath] ?: @"(不可写)");
+        SLLog(@"bundle container = %@", [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]);
         @try { SLBallCommandStart(); } @catch (NSException *e) {
             SLLog(@"#ball 口令装配失败: %@", e);
         }

@@ -1,4 +1,8 @@
 // v0.5.7：#ball 口令 —— 在任意输入框里打 #ball，立刻把悬浮球收起来 / 叫出来。
+// v0.1.3：补齐成一套口令，球本身出问题时也能自救：
+//   #ball / #球  收球、叫球
+//   #设置        直接进设置页（球没挂上时唯一的入口）
+//   #复位        球被拖丢 / 位置记坏了，拽回默认位置并强制显示
 //
 // 为什么用「输入框监听」而不是钩某个发送按钮：
 //   抖音的输入框有聊天、评论、搜索、资料好几套，各自不同的类，钩发送键要一个个找；
@@ -13,7 +17,15 @@
 #import "SLLog.h"
 #import <UIKit/UIKit.h>
 
-#define kSLBallToken @"#ball"
+// v0.1.3：完整口令表。中文别名更好打，也不再需要用户记住英文拼写。
+static NSArray<NSString *> *SLBallTokens(void) {
+    static NSArray *tokens = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = @[@"#ball", @"#球", @"#设置", @"#复位"];
+    });
+    return tokens;
+}
 
 static BOOL sSLBallBusy = NO;
 
@@ -38,6 +50,27 @@ static BOOL SLBallErase(id obj, NSUInteger count) {
     return YES;
 }
 
+// 找出「出现在末尾」的那条口令：# 后面必须干净（允许空格），
+// 这样 "#balloon" / "#球迷" 都不会误触发，输入框里已有草稿时也能用。
+static NSString *SLBallMatchToken(NSString *scan, NSRange *outRange) {
+    NSString *bestToken = nil;
+    NSRange best = NSMakeRange(NSNotFound, 0);
+    for (NSString *t in SLBallTokens()) {
+        NSRange r = [scan rangeOfString:t
+                                 options:(NSBackwardsSearch | NSCaseInsensitiveSearch)];
+        if (r.location == NSNotFound) continue;
+        if (!bestToken || r.location > best.location) {
+            bestToken = t;
+            best = r;
+        }
+    }
+    if (!bestToken) return nil;
+    NSString *tail = [scan substringFromIndex:NSMaxRange(best)];
+    if ([tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length) return nil;
+    if (outRange) *outRange = best;
+    return bestToken;
+}
+
 static void SLBallHandleChange(NSNotification *note) {
     if (sSLBallBusy) return;   // 回删本身会再触发通知，别递归
     id obj = note.object;
@@ -46,14 +79,10 @@ static void SLBallHandleChange(NSNotification *note) {
     NSString *raw = SLBallRawText(obj);
     if (!raw.length) return;
 
-    // 只认「#ball 出现在末尾」：#ball 后面必须干净（允许空格）。
-    // 这样 "#balloon" 不会误触发，输入框里已有草稿时也能用。
     NSString *scan = [raw stringByReplacingOccurrencesOfString:@"＃" withString:@"#"];
-    NSRange r = [scan rangeOfString:kSLBallToken
-                            options:(NSBackwardsSearch | NSCaseInsensitiveSearch)];
-    if (r.location == NSNotFound) return;
-    NSString *tail = [scan substringFromIndex:NSMaxRange(r)];
-    if ([tail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length) return;
+    NSRange r = NSMakeRange(NSNotFound, 0);
+    NSString *token = SLBallMatchToken(scan, &r);
+    if (!token) return;
 
     // 从 token 起到末尾一起删掉：连同后面可能多打的空格
     NSUInteger n = raw.length - r.location;
@@ -61,13 +90,21 @@ static void SLBallHandleChange(NSNotification *note) {
     sSLBallBusy = YES;
     @try {
         if (!SLBallErase(obj, n)) {
-            // 实在删不动就退回直接清空，至少别让 "#ball" 留在框里被发出去
+            // 实在删不动就退回直接清空，至少别让口令留在框里被发出去
             if ([obj isKindOfClass:[UITextField class]]) ((UITextField *)obj).text = @"";
             else if ([obj isKindOfClass:[UITextView class]]) ((UITextView *)obj).text = @"";
         }
-        BOOL hidden = !SLFloatIsHidden();
-        SLSetFloatHidden(hidden);
-        SLLog(@"SL-MOMO: #ball command -> %@", hidden ? @"hidden" : @"shown");
+        if ([token isEqualToString:@"#设置"]) {
+            SLLog(@"SL-MOMO: #设置 command -> open settings");
+            SLOpenSettingsFromCommand();
+        } else if ([token isEqualToString:@"#复位"]) {
+            SLLog(@"SL-MOMO: #复位 command -> reset position");
+            SLResetFloatPosition();
+        } else {
+            BOOL hidden = !SLFloatIsHidden();
+            SLSetFloatHidden(hidden);
+            SLLog(@"SL-MOMO: %@ command -> %@", token, hidden ? @"hidden" : @"shown");
+        }
     } @finally {
         sSLBallBusy = NO;
     }

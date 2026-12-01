@@ -2134,12 +2134,16 @@ static UIViewController *SLHostForPresent(UIView *anchor);   // 前向声明（�
 static UIViewController *SLHostForPresent(UIView *anchor) {
     UIViewController *host = nil;
     UIWindow *win = anchor.window;
+    // v0.1.3：球住在独立浮窗里（层级高于 App），present 必须落在 App 自己的窗口上，
+    // 否则设置浮窗会挂到浮窗根控制器上，dismiss / 尺寸 / 键盘都跟预期不一致。
+    if (win && win.windowLevel > UIWindowLevelNormal + 1) win = nil;
     if (win) host = win.rootViewController;
-    // 兜底：遍历所有 scene 的 window 找一个有 rootVC 的
+    // 兜底：遍历所有 scene 的 window 找一个有 rootVC 的（同样跳过浮层级窗口）
     if (!host) {
         for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
             if (![s isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                if (w.windowLevel > UIWindowLevelNormal + 1) continue;
                 if (w.rootViewController) { host = w.rootViewController; break; }
             }
             if (host) break;
@@ -3168,8 +3172,114 @@ void SLPresentSettings(UIViewController *host) {
     [SLFloatPanelController presentSettingsFrom:host];
 }
 
+#pragma mark - v0.1.3：独立浮窗（悬浮球不再寄生在 App 窗口上）
+
+// 快手冷启动 / 进直播间 / 返回首页时会反复创建、销毁临时 window（启动页、广告、
+// 登录引导、侧滑容器）。球挂在其中任何一个上，那个窗口一换球就跟着没了。
+// v0.1.2 的「窗口还活着就不搬」只判断 hidden / alpha，而 App 常把旧窗口从场景里
+// 摘下来、对象照样活着 —— 球就被永久留在了一个不在屏幕上的窗口里，
+// 表现正是用户报的「装完没有悬浮球」。
+//
+// v0.1.3 改成球自己住一个 UIWindow：
+//   · windowLevel = UIWindowLevelStatusBar + 1，压在所有 App 普通窗口之上、低于系统
+//     弹窗，不随 App 的窗口更替消失，也就不需要再在窗口之间搬来搬去；
+//   · 这个窗口只有球（展开后是胶囊）那一小块接受触摸，其余位置 hitTest 直接返回
+//     nil，事件原样落到下面的 App 窗口，不影响任何原有交互；
+//   · canBecomeKeyWindow = NO —— 不抢键盘焦点，输入、Toast、present 仍然发生在 App 窗口。
+
+@interface SLFloatWindow : UIWindow
+@end
+
+@interface SLFloatHostView : UIView
+@end
+
+static UIWindow *sSLFloatWin = nil;
+
+// 定义在下面（App 主窗口评选），这里只用它打一行诊断日志
+static UIWindow *SLKeyWindow(void);
+
+@implementation SLFloatWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeFirstResponder { return NO; }
+@end
+
+@implementation SLFloatHostView
+
+// 只有球所在的那块区域吃触摸，其它一律放行给下层窗口
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    SLFloatButton *ball = sSLFloatBtn;
+    if (!ball || ball.hidden || ball.alpha < 0.02 || ball.superview != self) return nil;
+    CGPoint p = [self convertPoint:point toView:ball];
+    // 展开成胶囊时球的 frame 会变宽，pointInside 跟着 bounds 走，不用额外留边
+    if (![ball pointInside:p withEvent:event]) return nil;
+    return [super hitTest:point withEvent:event];
+}
+
+@end
+
+static UIWindowScene *SLActiveWindowScene(void) {
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (!fallback) fallback = ws;
+        if (s.activationState == UISceneActivationStateForegroundActive) return ws;
+    }
+    return fallback;
+}
+
+// 复用永远优先：浮窗一旦建好就不再重建（重建会让球重新初始化，状态全丢）
+static UIWindow *SLEnsureFloatWindow(void) {
+    UIWindowScene *scene = SLActiveWindowScene();
+    if (!scene) return nil;
+
+    if (sSLFloatWin) {
+        if (sSLFloatWin.windowScene != scene) {
+            // 场景重建（分屏 / 切 App / 旋转重建）：把浮窗挂到新的场景上
+            sSLFloatWin.windowScene = scene;
+            SLLog(@"SL-MOMO: float window re-bound to scene");
+        }
+        CGRect b = scene.coordinateSpace.bounds;
+        if (!CGRectEqualToRect(sSLFloatWin.frame, b)) sSLFloatWin.frame = b;
+        return sSLFloatWin;
+    }
+
+    CGRect b = scene.coordinateSpace.bounds;
+    SLFloatHostView *host = [[SLFloatHostView alloc] initWithFrame:b];
+    host.backgroundColor = [UIColor clearColor];
+    host.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view = host;
+
+    SLFloatWindow *win = [[SLFloatWindow alloc] initWithWindowScene:scene];
+    win.frame = b;
+    win.backgroundColor = [UIColor clearColor];
+    win.opaque = NO;
+    win.windowLevel = UIWindowLevelStatusBar + 1;
+    win.rootViewController = root;
+    win.hidden = NO;
+    sSLFloatWin = win;
+    // 顺手把「App 那只主窗是谁」记下来：以后再说「没有球」，先看这行能不能认出主窗。
+    // 认不出来就说明 App 的窗口结构跟预期不一样，跟球本身的挂载没关系。
+    UIWindow *appWin = SLKeyWindow();
+    SLLog(@"SL-MOMO: overlay float window ready (level=%.0f) appWindow=%@",
+          (double)win.windowLevel, appWin ? NSStringFromClass([appWin class]) : @"(nil)");
+    return win;
+}
+
+// 球的唯一取用入口：全局弱引用在、且没被销毁就用它，否则去浮窗里按 tag 捞。
+// 以前这里各自写一遍 SLKeyWindow + viewWithTag，球搬家之后全都会捞空。
+static SLFloatButton *SLFindFloatButton(void) {
+    if (sSLFloatBtn) return sSLFloatBtn;
+    if (!sSLFloatWin) return nil;
+    return (SLFloatButton *)[sSLFloatWin viewWithTag:SLBtnTag];
+}
+
 // 键盘 / 状态栏 / 文本特效这些私有窗口不能挂球：挂上去要么看不见，要么跟着窗口一起消失
 static BOOL SLIsSystemOverlayWindow(UIWindow *w) {
+    if (w == sSLFloatWin) return YES;                 // 自己那只浮窗不参与「主窗口」评选
+    if ([w isKindOfClass:[SLFloatWindow class]]) return YES;
     NSString *cn = NSStringFromClass([w class]);
     if (cn.length == 0) return NO;
     return [cn containsString:@"TextEffects"] || [cn containsString:@"Keyboard"]
@@ -3240,23 +3350,11 @@ static UIWindow *SLKeyWindow(void) {
 // 再在同一个窗口里 bringSubviewToFront；转场结束后补抬一次（系统重排图层会把它压回去）。
 void SLRaiseFloatButton(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        SLFloatButton *btn = sSLFloatBtn;
-        if (!btn) {
-            UIWindow *w0 = SLKeyWindow();
-            btn = (SLFloatButton *)[w0 viewWithTag:SLBtnTag];
-        }
+        // v0.1.3：球在自己的浮窗里，浮窗层级本来就压在设置浮窗 / 试听卡片之上，
+        // 不需要再跨窗口搬家；这里只需要确保它还在，并在容器里提到最前。
+        SLEnsureFloatButton();
+        SLFloatButton *btn = SLFindFloatButton();
         if (!btn) return;
-
-        UIWindow *top = SLKeyWindow();
-        UIWindow *cur = btn.window;
-        if (top && cur && top != cur && top.windowLevel >= cur.windowLevel) {
-            [btn removeFromSuperview];
-            [top addSubview:btn];
-        }
-        // v0.4.61：present 的呈现容器是在球之后才加到 window 上的，对 window 自己
-        // bringSubviewToFront 抬不动球 —— 以前真正生效的是那次 0.4s 补抬，
-        // 录屏里就是「卡片先出来、球被压在下层，0.4s 后才窜上去」。改成对球自己的
-        // superview 提，并把补抬从 0.4s 提前到 0.05 / 0.18s（仍在系统重排之后）。
         [btn.superview bringSubviewToFront:btn];
 
         __weak SLFloatButton *weakBtn = btn;
@@ -3276,11 +3374,7 @@ void SLRaiseFloatButton(void) {
 }
 
 void SLRefreshFloatButton(void) {
-    SLFloatButton *btn = sSLFloatBtn;
-    if (!btn) {
-        UIWindow *w = SLKeyWindow();
-        btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-    }
+    SLFloatButton *btn = SLFindFloatButton();
     SLApplyFloatIcon(btn);
     // v0.4.40：装填了就亮成蓝的、撤销了回空闲 —— 名字（sl_loadIcon）和颜色一起走，
     // 否则会出现「名字写原声、球还是蓝的」这种自相矛盾。
@@ -3297,11 +3391,7 @@ void SLFloatTTSBeginWithTitle(NSString *title, NSTimeInterval limitSec, void (^c
     // v0.4.87：已在主线程就直接执行 —— 见 SLFloatTTSEnd 里的说明，异步排队会让
     // 调用方紧跟着写的那句同步状态设置抢在前面。
     void (^work)(void) = ^{
-        SLFloatButton *btn = sSLFloatBtn;
-        if (!btn) {
-            UIWindow *w = SLKeyWindow();
-            btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-        }
+        SLFloatButton *btn = SLFindFloatButton();
         if (!btn) return;
         [btn sl_ttsBegin:title limit:limitSec cancel:cancelBlock];
         // 胶囊可能刚从球展开，铺到顶层免得被面板压住
@@ -3318,11 +3408,7 @@ void SLFloatTTSBegin(NSTimeInterval limitSec, void (^cancelBlock)(void)) {
 void SLFloatTTSPhase(NSString *title) {
     if (!title.length) return;
     void (^work)(void) = ^{
-        SLFloatButton *btn = sSLFloatBtn;
-        if (!btn) {
-            UIWindow *w = SLKeyWindow();
-            btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-        }
+        SLFloatButton *btn = SLFindFloatButton();
         if (!btn) return;
         [btn sl_ttsPhase:title];
     };
@@ -3335,11 +3421,7 @@ void SLFloatTTSEnd(BOOL success, NSString *failText, void (^retryBlock)(void)) {
     // 而调用方「先 SLFloatTTSEnd 再 SLFloatSetState(Idle)」是同步连着写的 ——
     // Idle 抢在前面执行，那一刻相位还是 1，被闸门拦掉，结果球停在蓝、胶囊却在报失败。
     void (^work)(void) = ^{
-        SLFloatButton *btn = sSLFloatBtn;
-        if (!btn) {
-            UIWindow *w = SLKeyWindow();
-            btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-        }
+        SLFloatButton *btn = SLFindFloatButton();
         if (!btn) return;
         [btn sl_ttsEnd:success failText:failText retry:retryBlock];
     };
@@ -3349,11 +3431,7 @@ void SLFloatTTSEnd(BOOL success, NSString *failText, void (^retryBlock)(void)) {
 
 void SLFloatTTSAbort(NSString *hint) {
     void (^work)(void) = ^{
-        SLFloatButton *btn = sSLFloatBtn;
-        if (!btn) {
-            UIWindow *w = SLKeyWindow();
-            btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-        }
+        SLFloatButton *btn = SLFindFloatButton();
         if (btn) [btn sl_ttsAbort];
         if (hint.length) [AWECAUtils showToast:hint duration:1.6];
     };
@@ -3420,14 +3498,11 @@ BOOL SLFloatIsHidden(void) {
 void SLSetFloatHidden(BOOL hidden) {
     void (^work)(void) = ^{
         sSLFloatHidden = hidden;
-        // 隐藏期间窗口可能换过、球被迁走了，这里重新确保一次再取
+        // v0.1.3：球在自己的浮窗里，确保一次就够 —— 顺便把窗口的显隐也对上
         SLEnsureFloatButton();
-        SLFloatButton *btn = sSLFloatBtn;
-        if (!btn) {
-            UIWindow *w = SLKeyWindow();
-            btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-        }
-        btn.hidden = hidden;
+        SLFloatButton *btn = SLFindFloatButton();
+        if (btn) btn.hidden = hidden;
+        if (sSLFloatWin) sSLFloatWin.hidden = hidden;
         [AWECAUtils showToast:(hidden ? @"悬浮球已收起 · 再打 #ball 叫回来"
                                      : @"悬浮球回来了")
                      duration:1.5];
@@ -3438,36 +3513,27 @@ void SLSetFloatHidden(BOOL hidden) {
 }
 
 void SLEnsureFloatButton(void) {
-    UIWindow *w = SLKeyWindow();
+    // v0.1.3：宿主改成自己的浮窗。App 的窗口怎么换来换去都与球无关，
+    // 球只在这个常驻窗口里；也就不用再判断「旧窗还活着吗」这种注定会判断错的条件。
+    UIWindow *w = SLEnsureFloatWindow();
     if (!w) {
-        // 一直拿不到窗口就静默失败了，下次再出现「没有球」根本查不到原因 —— 限频记一条
+        // 连场景都还没有（App 还在启动早期）—— 限频记一条，定时器下一轮再来
         static CFAbsoluteTime last = 0;
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (now - last > 30.0) {
             last = now;
-            SLLog(@"SL-MOMO: no host window yet, float button not mounted");
+            SLLog(@"SL-MOMO: no scene yet, float window not created");
         }
         return;
     }
     SLFloatButton *btn = (SLFloatButton *)[w viewWithTag:SLBtnTag];
-    if (!btn) btn = sSLFloatBtn;   // 可能还挂在已经被换下去的旧窗口上
+    if (!btn) btn = sSLFloatBtn;   // 旧版本可能把球留在了 App 窗口上
     if (btn && btn.superview != w) {
-        // v0.1.2：当前窗口还活着就别搬。旧逻辑发现球不在 SLKeyWindow 就立刻迁，
-        // 但 SLKeyWindow 在快手多 window 间会抖动，导致球被反复 remove/add、
-        // 跟着临时弹窗闪现闪隐。现在只有「当前宿主窗口已不在窗口列表里 / 已隐藏」
-        // 这种真的没的地方了才迁移。
-        UIWindow *cur = btn.window;
-        BOOL curAlive = (cur && !cur.hidden && cur.alpha >= 0.02 &&
-                         [cur isKindOfClass:[UIWindow class]]);
-        if (curAlive) {
-            // 球所在窗口仍可见：保持不动，只更新全局引用
-            sSLFloatBtn = btn;
-            return;
-        }
+        // 常驻浮窗只有一个：球只要不在它里面，收回来即可（不销毁、不重建，位置和状态都保留）
         [btn removeFromSuperview];
         btn.center = SLClampFloatPos(btn.center, w.bounds.size);
         [w addSubview:btn];
-        SLLog(@"SL-MOMO: float button moved to top window (%@)", NSStringFromClass([w class]));
+        SLLog(@"SL-MOMO: float button re-homed to overlay window");
     }
     if (!btn) {
         CGPoint c = SLClampFloatPos(SLLoadFloatPos(w.bounds.size), w.bounds.size);
@@ -3478,9 +3544,52 @@ void SLEnsureFloatButton(void) {
         SLLog(@"SL-MOMO: float button mounted at %@", NSStringFromCGPoint(c));
         SLPackPrewarm();   // v0.4.34：启动后就把当前语音包解好，第一次录音也不用等
     }
-    // v0.5.7：被 #ball 收起来之后，换窗口重新挂载也不能自己冒头
+    // v0.5.7：被 #ball 收起来之后，重新挂载也不能自己冒头。
+    // 同时把浮窗一起收起：球都藏了，就没必要留一只全屏窗口在那儿。
     btn.hidden = sSLFloatHidden;
+    w.hidden = sSLFloatHidden;
     sSLFloatBtn = btn;
+}
+
+#pragma mark - v0.1.3：口令兜底入口
+
+// 万一球真的没挂上（或被 #ball 收起来了），用户还得有一条能进设置的路。
+// 这条走的是输入框口令（SLBallCommand），不依赖球本身。
+void SLOpenSettingsFromCommand(void) {
+    void (^work)(void) = ^{
+        SLEnsureFloatButton();
+        UIView *anchor = SLFindFloatButton();
+        if (!anchor) anchor = sSLFloatWin;
+        UIViewController *host = SLHostForPresent(anchor);
+        if (!host) host = [AWECAUtils topViewController];
+        if (!host) {
+            [AWECAUtils showToast:@"暂时找不到可用的界面，先进到快手主界面再试" duration:1.8];
+            return;
+        }
+        SLPresentSettings(host);
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+// 球被拖到屏幕外 / 位置记坏了（换个机型后比例失效）时的复位入口。
+void SLResetFloatPosition(void) {
+    void (^work)(void) = ^{
+        SLEnsureFloatButton();
+        SLFloatButton *btn = SLFindFloatButton();
+        if (!btn || !sSLFloatWin) return;
+        CGSize size = sSLFloatWin.bounds.size;
+        CGPoint c = SLClampFloatPos(CGPointMake(size.width - 36.0, size.height * 0.55), size);
+        btn.center = c;
+        SLStoreFloatPos(c, size);
+        sSLFloatHidden = NO;
+        btn.hidden = NO;
+        sSLFloatWin.hidden = NO;
+        [AWECAUtils showToast:@"悬浮球位置已复位" duration:1.5];
+        SLLog(@"SL-MOMO: float button position reset");
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
 }
 
 // 统一入口：异常不再静默吞掉（限频 30s 一条，避免轮询刷屏）
