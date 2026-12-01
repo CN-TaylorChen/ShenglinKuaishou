@@ -25,7 +25,6 @@
 #import "SLGlass.h"
 #import "AWECAAudioReplacer.h"
 #import "AWECADownloadManager.h"
-#import "SLTTSComposeController.h"
 #import "SLWatchOnce.h"
 #import "SLProfile.h"
 
@@ -277,8 +276,8 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
     (void)tv;
-    // 音色与合成：评论开关 + 私聊开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 文本转语音 + 语音包
-    if (section == 0) return 11;   // v0.1.15：合成口令提到本组第 3 行
+    // 音色与合成：评论开关 + 私聊开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 语音包
+    if (section == 0) return 10;   // v0.1.18：删掉「文本转语音」（与口令重复，失败会回填文字）
     if (section == 1) return 1;   // 主页外观：主页伪装
     if (section == 2) return 3;   // 其它：悬浮球图标 + API 凭证 + 运行日志
     return 0;
@@ -414,11 +413,6 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
                 cell.accessoryView = [self sl_ratioAccessory:kind];
             }
         } else if (ip.row == 9) {
-            // 音频来源并入本组；文字用系统默认色，不再着蓝。
-            cell.textLabel.text = @"文本转语音";
-            cell.detailTextLabel.text = @"输入文字";
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ip.row == 10) {
             cell.textLabel.text = @"语音包";
             if (![SLVoicePack isOneShotPending]) {
                 cell.detailTextLabel.text = @"原声";
@@ -505,11 +499,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
             [self sl_editRatio:kind];
             return;
         }
-        if (ip.row == 9) {                                  // 文本转语音
-            [self.navigationController pushViewController:[[SLTTSComposeController alloc] init] animated:YES];
-            return;
-        }
-        if (ip.row == 10) {                                  // 语音包
+        if (ip.row == 9) {                                  // 语音包
             [self.navigationController pushViewController:[[SLVoicePackController alloc] init] animated:YES];
             return;
         }
