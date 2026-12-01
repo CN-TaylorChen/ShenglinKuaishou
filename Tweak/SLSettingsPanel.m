@@ -70,7 +70,10 @@ static UIImage *SLThinSliderThumb(void) {
 
 #define kSLEnabledKey @"SLEnhanceEnabled"
 // 与 control 的 Version 保持一致（0.5.0）。原来写死 1.0.0，设置页标题栏一直显示旧号。
-#define SLVersion @"0.1.2"
+#ifndef SL_VERSION_STR
+#define SL_VERSION_STR @"0.1.11"   // 兜底：正常由 Makefile 用 control 的 PACKAGE_VERSION 传进来
+#endif
+#define SLVersion SL_VERSION_STR
 
 // v0.4.52：单元格玻璃色搬到 SLGlass（全站二级页共用同一个数），这里不再重复定义。
 
@@ -170,13 +173,15 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     [box addSubview:icon];
 
     UILabel *name = [[UILabel alloc] initWithFrame:CGRectZero];
-    name.text = @"声临 · 抖音版";
+    name.text = @"声临 · 快手版";
     name.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     name.textColor = [UIColor labelColor];
     [name sizeToFit];
 
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectZero];
-    ver.text = [NSString stringWithFormat:@"v%@", SLVersion];
+    NSString *verStr = SLVersion;
+    if (!verStr.length) verStr = @"0.1.11";   // PACKAGE_VERSION 没传进来时兜底
+    ver.text = [NSString stringWithFormat:@"v%@", verStr];
     ver.font = [UIFont systemFontOfSize:11];
     ver.textColor = [UIColor secondaryLabelColor];
     [ver sizeToFit];

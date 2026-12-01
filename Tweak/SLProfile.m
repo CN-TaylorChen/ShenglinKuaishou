@@ -5059,7 +5059,7 @@ void SLProfileStart(void) {
     }
 
     if (ip.section == 1) {
-        NSArray *titles = @[@"昵称", @"抖音号", @"简介"];
+        NSArray *titles = @[@"昵称", @"快手号", @"简介"];
         cell.textLabel.text = titles[ip.row];
         NSArray *keys = @[SLProfKeyNickname, SLProfKeyUID, SLProfKeySignature];
         NSString *v = SLProfStr(keys[ip.row]);
@@ -5112,7 +5112,7 @@ void SLProfileStart(void) {
 
     if (ip.section == 1) {
         if (ip.row == 0) { title = @"昵称"; key = SLProfKeyNickname; }
-        else if (ip.row == 1) { title = @"抖音号"; key = SLProfKeyUID; }
+        else if (ip.row == 1) { title = @"快手号"; key = SLProfKeyUID; }
         else { title = @"简介"; key = SLProfKeySignature; }
     } else {
         if (ip.row == 0) { title = @"作品数"; key = SLProfKeyAweme; kb = UIKeyboardTypeNumberPad; }
