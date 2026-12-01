@@ -5,11 +5,13 @@
 #import "AWECAUtils.h"
 #import "AWECAAudioReplacer.h"
 #import "AWECATTSManager.h"
+#import "AWECATTSVoiceListController.h"
 #import "SLLog.h"
 #import "SLGlass.h"
 #import <PhotosUI/PhotosUI.h>
 #import <AVFoundation/AVFoundation.h>
-#include <stdlib.h>   // v0.4.75：SLHazeImage 里的 calloc/free
+#include <stdlib.h>
+#include <math.h>   // v0.4.75：SLHazeImage 里的 calloc/free
 
 // ===================== 悬浮球图标 =====================
 // v0.4.33：默认图标换成「双声波」品牌图形（代码绘制，黑底 + 六根条：
@@ -302,6 +304,20 @@ static UIImage *SLTransparentImage(void) {
 }
 @end
 
+// v0.1.19：长按主球扇出的三颗快捷键球（引擎 / 语音包 / 设置），姿态照搬 ShenglinVcam 的长按扇：
+// 球贴哪条边，扇口就朝屏幕内侧张开，球沿弧排布，手指滑到哪颗哪颗高亮，松手执行；
+// 在同一颗球上停留满 0.6s 再松手走「二级动作」（引擎→音色列表，语音包→包列表）。
+static SLFanKSView *sSLFanView = nil;   // v0.1.19 长按扇（当前展开中的那一张）
+
+@interface SLFanKSView : UIView
+- (instancetype)initWithHostSize:(CGSize)hostSize ballCenter:(CGPoint)center;
+- (void)sl_show;
+- (void)sl_hide;
+- (void)sl_trackPoint:(CGPoint)p;
+@property (nonatomic, readonly) NSInteger slPicked;    // 松手落点，-1 = 没落在任何球上
+@property (nonatomic, readonly) BOOL slDwelled;        // 松手时是否已停留满 0.6s
+@end
+
 @interface SLFloatButton : UIButton
 @property (nonatomic, assign) BOOL slExpanded;
 @property (nonatomic, assign) SLFloatState slState;
@@ -326,6 +342,12 @@ static UIImage *SLTransparentImage(void) {
 - (void)sl_updateMirrorDuringDrag;
 - (void)sl_settlePillToEdge;
 /// v0.4.82：合成状态直接长在胶囊里（取代 v0.4.81 的独立进度卡片）
+/// v0.1.19：长按扇的三颗球动作
+- (void)sl_fanActionIndex:(NSInteger)idx dwell:(BOOL)dwell;
+- (UIViewController *)sl_fanHost;
+- (void)sl_fanOpenVoiceList;
+- (void)sl_fanOpenPackList;
+- (void)sl_fanOpenSettings;
 - (void)sl_ttsBegin:(NSString *)title limit:(NSTimeInterval)limit cancel:(void (^)(void))cancelBlock;
 - (void)sl_ttsPhase:(NSString *)title;
 /// 结论落定：成功 → 直接收球；失败 → 原地转红停一会儿，右端给「重试」。
@@ -852,7 +874,7 @@ static UIImage *SLTransparentImage(void) {
         [self addGestureRecognizer:pan];
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(sl_longPress:)];
         lp.minimumPressDuration = 0.45;
-        lp.allowableMovement = 12;   // 拖动换位置时不会误触
+        lp.allowableMovement = 900;  // v0.1.19：要能一直滑到扇上的球，12pt 会中途取消
         [self addGestureRecognizer:lp];
 
         // v0.4.45：进后台时 CoreAnimation 会把光晕那两条无限循环动画整条摘掉，
@@ -2091,17 +2113,9 @@ static UIImage *SLTransparentImage(void) {
 static UIViewController *SLHostForPresent(UIView *anchor);   // 前向声明（定义在长按处）
 
 - (void)sl_tap {
-    // v0.1.0 快手版：去掉「单击变胶囊」这层交互，单击球直接进设置。
-    // 长按在快手加固包上拿不到宿主 VC，改以单击为唯一稳定入口。
-    if (CFAbsoluteTimeGetCurrent() - _longPressAt < 0.5) return;
-    UIViewController *top = SLHostForPresent(self);
-    if (!top) top = [AWECAUtils topViewController];
-    if (!top) {
-        SLLog(@"单击进设置失败：拿不到宿主 VC");
-        return;
-    }
-    [SLFloatPanelController presentSettingsFrom:top];
-    _longPressAt = CFAbsoluteTimeGetCurrent();
+    // v0.1.19：按用户要求，单击动作整个移除 —— 球不再「点一下进设置」。
+    // 现在唯一入口是长按出扇（扇里第三颗是设置），点球什么也不做。
+    return;
 }
 
 - (void)sl_homeDown {
@@ -2167,29 +2181,125 @@ static UIViewController *SLHostForPresent(UIView *anchor) {
 }
 
 - (void)sl_longPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    _longPressAt = CFAbsoluteTimeGetCurrent();
-    // v0.4.47：球态长按任意处进设置；胶囊态仅 logo 端（图标那一端）长按进设置，
-    // 中段长按留给拖动——「长按 logo 进设置」与「长按中段拖动」互不冲突。
-    if (self.slExpanded) {
-        CGPoint p = [g locationInView:self];
-        if (!CGRectContainsPoint(_homeBtn.frame, p)) return;
-    }
-    // v0.4.65：设置已开着时长按球 = 关闭设置（不必再点「完成」）
-    if ([SLFloatPanelController isSettingsOpen]) {
-        [SLFloatPanelController dismissSettings];
+    // v0.1.19：长按 = 扇出三颗快捷键球（引擎 / 语音包 / 设置）。Began 建扇，
+    // Changed 跟手高亮，Ended 松手执行，Cancelled 收扇。
+    if (g.state == UIGestureRecognizerStateBegan) {
         _longPressAt = CFAbsoluteTimeGetCurrent();
+        // 胶囊态（合成中）不出扇：这时球身上挂着进度条和取消键，铺一张扇只会打架
+        if (self.slExpanded) return;
+        UIWindow *win = self.window;
+        if (!win) { SLLog(@"长按出扇失败：球不在窗口里"); return; }
+        [sSLFanView removeFromSuperview];
+        CGPoint c = [self.superview convertPoint:self.center toView:win];
+        sSLFanView = [[SLFanKSView alloc] initWithHostSize:win.bounds.size ballCenter:c];
+        [win addSubview:sSLFanView];
+        [sSLFanView sl_show];
+        [sSLFanView sl_trackPoint:[g locationInView:sSLFanView]];
         return;
     }
-    UIViewController *top = SLHostForPresent(self);
-    if (!top) top = [AWECAUtils topViewController];   // 极端兜底
-    if (!top) {
-        SLLog(@"长按进设置失败：拿不到宿主 VC");
+    if (g.state == UIGestureRecognizerStateChanged) {
+        [sSLFanView sl_trackPoint:[g locationInView:sSLFanView]];
         return;
     }
-    [SLFloatPanelController presentSettingsFrom:top];
-    // 重新打时间戳：松手时的 touchUpInside 不会再误触发「展开 / 收起」
+    SLFanKSView *fan = sSLFanView;
+    sSLFanView = nil;
+    [fan sl_hide];
     _longPressAt = CFAbsoluteTimeGetCurrent();
+    if (g.state == UIGestureRecognizerStateEnded && fan) {
+        NSInteger idx = fan.slPicked;
+        BOOL dwell = fan.slDwelled;
+        if (idx >= 0) {
+            SLLog(@"长按扇松手 pick=%ld dwell=%d", (long)idx, dwell ? 1 : 0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [self sl_fanActionIndex:idx dwell:dwell];
+            });
+        }
+    }
+}
+
+#pragma mark - v0.1.19 扇上的三颗球
+
+- (void)sl_fanActionIndex:(NSInteger)idx dwell:(BOOL)dwell {
+    if (idx == 0) {                       // 引擎：短按切换火山 / Fish，停留 0.6s 选音色
+        if (dwell) { [self sl_fanOpenVoiceList]; return; }
+        AWECATTSManager *mgr = [AWECATTSManager shared];
+        mgr.fishEngine = !mgr.fishEngine;
+        [mgr saveConfig];
+        NSString *name = mgr.fishEngine ? @"Fish Audio" : @"火山引擎";
+        SLLog(@"扇：切换合成引擎 -> %@", name);
+        [AWECAUtils showToast:[NSString stringWithFormat:@"引擎：%@", name] duration:1.6];
+        return;
+    }
+    if (idx == 1) {                       // 语音包：短按装载 / 卸载，停留 0.6s 打开列表
+        if (dwell) { [self sl_fanOpenPackList]; return; }
+        if ([SLVoicePack isOneShotPending] && [SLVoicePack armedSource] == SLArmedSourcePack) {
+            [SLVoicePack disarmArmedAudio];
+            SLLog(@"扇：卸载语音包");
+            [AWECAUtils showToast:@"已卸下语音包，回到原声" duration:1.6];
+            SLRefreshFloatButton();
+            return;
+        }
+        NSDictionary *pack = [SLVoicePack activePack];
+        if (!pack) {
+            NSArray *all = [SLVoicePack allPacks];
+            pack = all.count ? all.firstObject : nil;
+        }
+        if (!pack) {
+            [AWECAUtils showToast:@"还没有语音包，长按停在「语音包」球上打开列表" duration:2.2];
+            return;
+        }
+        NSString *pname = pack[@"name"] ?: @"语音包";
+        [SLVoicePack armPack:pack completion:^(BOOL ok) {
+            SLLog(@"扇：装载语音包 %@ ok=%d", pname, ok ? 1 : 0);
+            [AWECAUtils showToast:(ok ? [NSString stringWithFormat:@"已装载：%@", pname]
+                                     : @"装载失败，换一条试试") duration:1.8];
+            SLRefreshFloatButton();
+        }];
+        return;
+    }
+    if (idx == 2) {                       // 设置
+        [self sl_fanOpenSettings];
+    }
+}
+
+- (UIViewController *)sl_fanHost {
+    UIViewController *top = SLHostForPresent(self);
+    if (!top) top = [AWECAUtils topViewController];
+    return top;
+}
+
+- (void)sl_fanOpenVoiceList {
+    AWECATTSManager *mgr = [AWECATTSManager shared];
+    BOOL fish = mgr.fishEngine;
+    UIViewController *top = [self sl_fanHost];
+    if (!top) { SLLog(@"音色列表：拿不到宿主 VC"); return; }
+    AWECATTSVoiceListController *vc = [[AWECATTSVoiceListController alloc] init];
+    vc.fishMode = fish;
+    vc.onVoiceSelected = ^(NSString *voiceType, NSString *voiceName) {
+        AWECATTSManager *m = [AWECATTSManager shared];
+        if (fish) { m.fishVoiceType = voiceType; m.fishVoiceName = voiceName; }
+        else { m.voiceType = voiceType; m.voiceName = voiceName; }
+        [m saveConfig];
+        SLLog(@"扇：选音色 %@ (%@)", voiceName, fish ? @"fish" : @"volcano");
+        [AWECAUtils showToast:[NSString stringWithFormat:@"音色：%@", voiceName.length ? voiceName : voiceType] duration:1.8];
+        [top dismissViewControllerAnimated:YES completion:nil];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [top presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)sl_fanOpenPackList {
+    UIViewController *top = [self sl_fanHost];
+    if (!top) { SLLog(@"语音包列表：拿不到宿主 VC"); return; }
+    [SLFloatPanelController presentVoicePackFrom:top];
+}
+
+- (void)sl_fanOpenSettings {
+    UIViewController *top = [self sl_fanHost];
+    if (!top) { SLLog(@"设置：拿不到宿主 VC"); return; }
+    [SLFloatPanelController presentSettingsFrom:top];
 }
 
 #pragma mark 布局
@@ -3784,5 +3894,238 @@ void SLStartEntryWatcher(void) {
         });
     }];
 }
+
+@end
+
+#pragma mark - v0.1.19 三球长按扇（姿态照搬 ShenglinVcam）
+
+#define kSLFanBall    44.0
+#define kSLFanRadius  96.0
+#define kSLFanSpread  24.0
+#define kSLFanDwell   0.60   // 停在球上多久算「二级动作」
+
+static UIColor *SLFanAccent(void) {
+    return [UIColor colorWithRed:0.35 green:0.86 blue:1.0 alpha:1.0];
+}
+
+static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightMedium];
+    UIImage *img = [UIImage systemImageNamed:name withConfiguration:cfg];
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+@implementation SLFanKSView {
+    CGSize _host;
+    CGPoint _anchor;
+    NSInteger _hover;
+    CFAbsoluteTime _hoverAt;
+    BOOL _dwelled;
+    NSInteger _picked;
+    NSTimer *_tick;
+    UIView *_plate;
+    NSMutableArray<UIView *> *_balls;
+    NSMutableArray<UILabel *> *_titles;
+    NSMutableArray<UILabel *> *_details;
+    NSMutableArray<CAShapeLayer *> *_rings;
+    NSMutableArray<CAShapeLayer *> *_arcs;
+}
+
+- (instancetype)initWithHostSize:(CGSize)hostSize ballCenter:(CGPoint)center {
+    self = [super initWithFrame:CGRectMake(0, 0, hostSize.width, hostSize.height)];
+    if (!self) return nil;
+    _host = hostSize;
+    _anchor = center;
+    _hover = -1;
+    _picked = -1;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = NO;      // 手势还挂在球上，扇只负责画
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    // 扇口朝屏幕内侧展开：看球离哪条边最近
+    CGFloat dl = center.x, dr = hostSize.width - center.x;
+    CGFloat dt = center.y, db = hostSize.height - center.y;
+    CGFloat best = MIN(MIN(dl, dr), MIN(dt, db));
+    CGFloat base = 0;
+    if (best == dr) base = 180;
+    else if (best == dl) base = 0;
+    else if (best == dt) base = 90;
+    else base = 270;
+
+    AWECATTSManager *mgr = [AWECATTSManager shared];
+    NSString *engineDetail = mgr.fishEngine ? @"Fish" : @"火山";
+    NSString *packDetail = @"未装";
+    if ([SLVoicePack isOneShotPending]) {
+        if ([SLVoicePack armedSource] == SLArmedSourceAI) packDetail = @"AI 语音";
+        else {
+            NSDictionary *p = [SLVoicePack activePack];
+            if (p) {
+                packDetail = p[@"name"] ?: @"已装";
+                if (packDetail.length > 5) packDetail = [[packDetail substringToIndex:5] stringByAppendingString:@"…"];
+            }
+        }
+    }
+    NSArray *titleTexts = @[@"引擎", @"语音包", @"设置"];
+    NSArray *detailTexts = @[engineDetail, packDetail, @""];
+    NSArray *symbols = @[@"waveform", @"person.wave.2.fill", @"gearshape.fill"];
+
+    _balls = [NSMutableArray array];
+    _titles = [NSMutableArray array];
+    _details = [NSMutableArray array];
+    _rings = [NSMutableArray array];
+    _arcs = [NSMutableArray array];
+
+    for (NSInteger i = 0; i < 3; i++) {
+        CGFloat deg = base + (i - 1) * kSLFanSpread;
+        CGFloat rad = deg * (CGFloat)M_PI / 180.0;
+        CGPoint c = CGPointMake(center.x + kSLFanRadius * cos(rad),
+                                center.y + kSLFanRadius * sin(rad));
+        c.x = MIN(MAX(c.x, kSLFanBall / 2 + 6), hostSize.width - kSLFanBall / 2 - 6);
+        c.y = MIN(MAX(c.y, kSLFanBall / 2 + 30), hostSize.height - kSLFanBall / 2 - 34);
+
+        UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(c.x - kSLFanBall / 2, c.y - kSLFanBall / 2, kSLFanBall, kSLFanBall)];
+        ball.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+        ball.layer.cornerRadius = kSLFanBall / 2;
+        ball.layer.cornerCurve = kCALayerCornerCurveCircular;
+        ball.layer.borderWidth = 1.0;
+        ball.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
+        ball.layer.shadowColor = [UIColor blackColor].CGColor;
+        ball.layer.shadowOpacity = 0.25;
+        ball.layer.shadowRadius = 8;
+        ball.layer.shadowOffset = CGSizeMake(0, 3);
+        ball.userInteractionEnabled = NO;
+
+        UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 22, 22)];
+        icon.center = CGPointMake(kSLFanBall / 2, kSLFanBall / 2);
+        icon.image = SLFanSymbol(symbols[i], 17);
+        icon.tintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.96];
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        [ball addSubview:icon];
+
+        // 高亮环
+        CAShapeLayer *ring = [CAShapeLayer layer];
+        ring.frame = ball.bounds;
+        ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(ball.bounds, -1, -1)].CGPath;
+        ring.strokeColor = SLFanAccent().CGColor;
+        ring.fillColor = [UIColor clearColor].CGColor;
+        ring.lineWidth = 1.6;
+        ring.opacity = 0.0;
+        [ball.layer addSublayer:ring];
+        // 停留进度弧
+        CAShapeLayer *arc = [CAShapeLayer layer];
+        arc.frame = ball.bounds;
+        arc.path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(kSLFanBall / 2, kSLFanBall / 2)
+                                                  radius:kSLFanBall / 2 + 3.5
+                                              startAngle:-M_PI / 2
+                                                endAngle:M_PI * 1.5
+                                               clockwise:YES].CGPath;
+        arc.strokeColor = SLFanAccent().CGColor;
+        arc.fillColor = [UIColor clearColor].CGColor;
+        arc.lineWidth = 2.0;
+        arc.strokeEnd = 0.0;
+        arc.opacity = 0.0;
+        [ball.layer addSublayer:arc];
+
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(c.x - 40, CGRectGetMaxY(ball.frame) + 3, 80, 12)];
+        title.text = titleTexts[i];
+        title.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+        title.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.92];
+        title.textAlignment = NSTextAlignmentCenter;
+        title.userInteractionEnabled = NO;
+
+        UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(c.x - 44, CGRectGetMaxY(title.frame) - 1, 88, 11)];
+        detail.text = detailTexts[i];
+        detail.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightRegular];
+        detail.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.62];
+        detail.textAlignment = NSTextAlignmentCenter;
+        detail.userInteractionEnabled = NO;
+
+        [self addSubview:ball];
+        [self addSubview:title];
+        [self addSubview:detail];
+        [_balls addObject:ball];
+        [_titles addObject:title];
+        [_details addObject:detail];
+        [_rings addObject:ring];
+        [_arcs addObject:arc];
+    }
+    return self;
+}
+
+- (void)sl_show {
+    if (!_balls.count) return;
+    for (NSInteger i = 0; i < 3; i++) {
+        UIView *ball = _balls[i];
+        CGPoint target = ball.center;
+        ball.center = CGPointMake(_anchor.x, _anchor.y);
+        ball.alpha = 0.0;
+        ball.transform = CGAffineTransformMakeScale(0.55, 0.55);
+        _titles[i].alpha = 0.0;
+        _details[i].alpha = 0.0;
+        [UIView animateWithDuration:0.30 delay:0.03 * i usingSpringWithDamping:0.78
+              initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            ball.center = target;
+            ball.alpha = 1.0;
+            ball.transform = CGAffineTransformIdentity;
+            self->_titles[i].alpha = 1.0;
+            self->_details[i].alpha = 1.0;
+        } completion:nil];
+    }
+    [_tick invalidate];
+    _tick = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0 target:self selector:@selector(sl_tick) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:_tick forMode:NSRunLoopCommonModes];
+}
+
+- (void)sl_hide {
+    [_tick invalidate];
+    _tick = nil;
+    _picked = _hover;
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.16 animations:^{
+        weakSelf.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        [weakSelf removeFromSuperview];
+    }];
+}
+
+- (void)sl_trackPoint:(CGPoint)p {
+    NSInteger hit = -1;
+    CGFloat bestD = kSLFanBall * 0.82;
+    for (NSInteger i = 0; i < (NSInteger)_balls.count; i++) {
+        CGPoint c = _balls[i].center;
+        CGFloat d = hypot(p.x - c.x, p.y - c.y);
+        if (d < bestD) { bestD = d; hit = i; }
+    }
+    if (hit == _hover) return;
+    _hover = hit;
+    _hoverAt = CFAbsoluteTimeGetCurrent();
+    _dwelled = NO;
+    for (NSInteger i = 0; i < (NSInteger)_balls.count; i++) {
+        BOOL on = (i == (NSInteger)hit);
+        [_rings[i] setOpacity:on ? 1.0 : 0.0];
+        [_arcs[i] setOpacity:on ? 1.0 : 0.0];
+        [_arcs[i] setStrokeEnd:0.0];
+        _balls[i].backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:on ? 0.18 : 0.10];
+    }
+    if (hit >= 0) {
+        UISelectionFeedbackGenerator *g = [[UISelectionFeedbackGenerator alloc] init];
+        [g selectionChanged];
+    }
+}
+
+- (void)sl_tick {
+    if (_hover < 0 || _hover >= (NSInteger)_balls.count) return;
+    double elapsed = CFAbsoluteTimeGetCurrent() - _hoverAt;
+    CGFloat prog = (CGFloat)MIN(1.0, MAX(0.0, elapsed / kSLFanDwell));
+    [_arcs[_hover] setStrokeEnd:prog];
+    if (prog >= 1.0 && !_dwelled) {
+        _dwelled = YES;
+        _balls[_hover].backgroundColor = [SLFanAccent() colorWithAlphaComponent:0.26];
+        UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [g impactOccurred];
+    }
+}
+
+- (NSInteger)slPicked { return _picked; }
+- (BOOL)slDwelled { return _dwelled; }
 
 @end
