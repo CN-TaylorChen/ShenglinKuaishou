@@ -599,7 +599,22 @@ static void hook_imDidStop(id self, SEL _cmd, id recorder, id info) {
     if (path.length && !enhance.privateSkipOnce && enhance.privateEnhanceEnabled &&
         [enhance isEnhancingSourcePath:path]) {
         double autoDur = 0;
-        if ([enhance applyFinishedEnhancementToSourcePath:path duration:&autoDur]) {
+        // v0.1.17：这里必须等到合成完再放行，否则快手立刻把原声发出去，再弹「用这条」等于白发。
+        // 关键：不能 sleep —— 主线程一停流水线的回调也跟着停。改成「跑 runloop 泵」等待：
+        // 主线程仍然在转，流水线的 TOS/ASR/TTS 回调照常执行，我们只是把「放行发送」推迟几秒。
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
+        NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+        // 只轮询「还在不在合成」，不反复调用回写（回写会把文件重写一遍）
+        NSString *snap = [enhance snapshotPathForSourcePath:path];
+        while (snap.length && [enhance isEnhancingPath:snap] && [deadline timeIntervalSinceNow] > 0) {
+            @autoreleasepool {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            }
+        }
+        BOOL doneNow = [enhance applyFinishedEnhancementToSourcePath:path duration:&autoDur];
+        SLLog(@"IM 等待合成 %.2fs 结果=%@", CFAbsoluteTimeGetCurrent() - t0, doneNow ? @"ok" : @"未完成");
+        if (doneNow) {
             SLLog(@"IM 自动合成回写 ok dur=%.2f", autoDur);
             AWECAFixVoiceInfoDuration(info, autoDur);
         } else if (enhance.armOnFinish == NO) {
