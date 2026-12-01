@@ -220,10 +220,29 @@ static IMP AWECAGetOrigIMP(Class cls, SEL sel) {
 // createVoiceAttachmentWithFilePath:duration: 的实现者（运行时探测）
 static Class sAttachmentClass = Nil;
 
+// v0.1.5：快手语音消息的秒数来自「用户录了多久」，文件被换成 1 秒的合成音后
+// 秒数仍是 5 秒 —— 播放只响 1 秒、上传按 5 秒校验，都像「没换」。
+// 拿到写回后的真实时长就改这个字段。
+static void AWECAFixVoiceInfoDuration(id info, double dur) {
+    if (!info || dur <= 0.2) return;
+    NSArray *keys = @[@"duration", @"voiceDuration", @"durationInSeconds", @"durationMs", @"audioDuration"];
+    for (NSString *k in keys) {
+        @try {
+            id cur = [info valueForKey:k];
+            if (!cur) continue;
+            double v = [k.lowercaseString hasSuffix:@"ms"] ? dur * 1000.0 : dur;
+            [info setValue:@(v) forKey:k];
+            SLLog(@"VOICE-DUR %@ -> %.3f", k, v);
+            return;
+        } @catch (NSException *e) {}
+    }
+}
+
 static void hook_createAttachment(id self, SEL _cmd, NSString *filePath, double duration) {
     NSString *path = AWECAPathFromValue(filePath);
     AWECARecordEnhance *enhance = [AWECARecordEnhance shared];
     AWECAAudioReplacer *replacer = [AWECAAudioReplacer shared];
+    BOOL replacedNow = NO;
 
     if (path.length) {
         SLLog(@"CMT attach path=%@ exists=%d armedLocal=%d replacerOn=%d enh=%d armed=%d",
@@ -236,6 +255,7 @@ static void hook_createAttachment(id self, SEL _cmd, NSString *filePath, double 
         // 必须在 %orig 之前换——原生随后读该文件建附件并起上传。
         if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
             BOOL done = [replacer replaceAudioAtPath:path];
+            replacedNow = done;
             SLLog(@"CMT attach direct-replace %@ target=%@", done ? @"ok" : @"失败", path.lastPathComponent);
             [enhance consumeArmedLocalAudio];
             SLFloatPushResult(done);
@@ -259,7 +279,12 @@ static void hook_createAttachment(id self, SEL _cmd, NSString *filePath, double 
     // 每个类调自己的原实现（多类实现同一 selector 时不能共用全局 orig）
     IMP orig = AWECAGetOrigIMP([self class], _cmd);
     if (!orig) orig = AWECAGetOrigIMP(sAttachmentClass, _cmd);
-    if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, filePath, duration);
+    double sendDuration = duration;
+    if (replacedNow && replacer.lastWrittenDuration > 0.2) {
+        sendDuration = replacer.lastWrittenDuration;
+        SLLog(@"CMT attach duration %.2f -> %.2f", duration, sendDuration);
+    }
+    if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, filePath, sendDuration);
 }
 
 static void setupAttachmentHook(void) {
@@ -292,10 +317,12 @@ static void hook_voiceDidFinish(id self, SEL _cmd, id voiceInfo) {
               path.lastPathComponent, [enhance hasArmedLocalAudio],
               enhance.enhanceEnabled, enhance.cancelledTake);
         if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
-            BOOL done = [[AWECAAudioReplacer shared] replaceAudioAtPath:path];
+            AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
+            BOOL done = [r replaceAudioAtPath:path];
             [enhance consumeArmedLocalAudio];
             SLFloatPushResult(done);
             SLLog(@"CMT didFinish replace %@", done ? @"ok" : @"失败");
+            if (done) AWECAFixVoiceInfoDuration(voiceInfo, r.lastWrittenDuration);
         } else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
             SLFloatPush(SLFloatStateSynthesizing);
             [enhance beginIfNeededAtPath:path];
@@ -315,10 +342,12 @@ static void hook_voiceDidStop(id self, SEL _cmd, id voiceInfo) {
               [enhance hasArmedLocalAudio], enhance.enhanceEnabled);
         // 装填了本地音频：在 VoiceInfo 落地前就地替换，双保险
         if (!enhance.cancelledTake && [enhance hasArmedLocalAudio]) {
-            BOOL done = [[AWECAAudioReplacer shared] replaceAudioAtPath:path];
+            AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
+            BOOL done = [r replaceAudioAtPath:path];
             [enhance consumeArmedLocalAudio];
             SLFloatPushResult(done);
             SLLog(@"CMT didStop replace %@", done ? @"ok" : @"失败");
+            if (done) AWECAFixVoiceInfoDuration(voiceInfo, r.lastWrittenDuration);
         } else if (!enhance.cancelledTake && [enhance shouldRunForCommentRecording]) {
             SLFloatPush(SLFloatStateSynthesizing);
             [enhance beginIfNeededAtPath:path];
@@ -445,10 +474,12 @@ static void hook_imDidStop(id self, SEL _cmd, id recorder, id info) {
 
     // 装填本地音频：私聊发送点即唯一替换处，就地覆盖后放行原生发送
     if (path.length && !enhance.privateSkipOnce && [enhance hasArmedLocalAudio]) {
-        BOOL done = [[AWECAAudioReplacer shared] replaceAudioAtPath:path];
+        AWECAAudioReplacer *r = [AWECAAudioReplacer shared];
+        BOOL done = [r replaceAudioAtPath:path];
         [enhance consumeArmedLocalAudio];
         SLFloatPushResult(done);
-        SLLog(@"IM 直替换 %@ path=%@", done ? @"ok" : @"失败", path.lastPathComponent);
+        SLLog(@"IM 直替换 %@ path=%@ dur=%.2f", done ? @"ok" : @"失败", path.lastPathComponent, r.lastWrittenDuration);
+        if (done) AWECAFixVoiceInfoDuration(info, r.lastWrittenDuration);
     }
     IMP orig = AWECAGetOrigIMP([self class], _cmd);
     if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, recorder, info);
@@ -505,7 +536,7 @@ static void SLInstallAllSwizzles(void) {
         // v0.1.3：第一件事先落一行「我进来了」。
         // 以前这条日志排在所有装配之后，一旦前面某步抛异常，日志里连「dylib 有没有
         // 被加载」都看不出来，只能靠猜。
-        SLLog(@"==== 声临·快手版 v0.1.3 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.5 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。

@@ -9,6 +9,7 @@
 #import "SLVoicePack.h"
 #import "SLEntry.h"
 #import "SLLog.h"
+#import "SLKSAudioWriter.h"
 #import <UIKit/UIKit.h>
 
 // 录音文件识别标准版：submit 提交 + query 轮询（两段式异步）
@@ -773,31 +774,18 @@ static void AWECAWalkHideStatusDots(UIView *v, BOOL hide) {
         if (completion) completion(NO);
         return;
     }
-    NSString *ext = synthPath.pathExtension.lowercaseString;
-    if ([ext isEqualToString:@"m4a"] || [ext isEqualToString:@"aac"]) {
-        NSError *err = nil;
-        [[NSFileManager defaultManager] removeItemAtPath:targetPath error:nil];
-        BOOL ok = [[NSFileManager defaultManager] copyItemAtPath:synthPath toPath:targetPath error:&err];
-        if (completion) completion(ok);
-        return;
-    }
-
-    NSString *tmp = [targetPath stringByAppendingString:@".aweca.m4a"];
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-    [AWECAUtils convertAudioAtPath:synthPath toOutputPath:tmp completion:^(BOOL success, NSError *error) {
-        if (!success) {
-            if (completion) completion(NO);
-            return;
-        }
-        [[NSFileManager defaultManager] removeItemAtPath:targetPath error:nil];
-        NSError *mvErr = nil;
-        BOOL ok = [[NSFileManager defaultManager] moveItemAtPath:tmp toPath:targetPath error:&mvErr];
-        if (!ok) {
-            ok = [[NSFileManager defaultManager] copyItemAtPath:tmp toPath:targetPath error:nil];
-            [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-        }
-        if (completion) completion(ok);
-    }];
+    // v0.1.5：走和「装填直替换」同一条写回通道 —— 嗅探目标容器，ADTS 目标先转成
+    // 16k 单声道 AAC-LC；并且就地覆写保留 inode（此前 remove+copy 会让快手已打开的
+    // 句柄读到被删掉的旧 inode，日志成功但发出去是原声）。
+    double dur = 0;
+    NSUInteger len = 0;
+    BOOL ok = [SLKSAudioWriter writeAudioFile:synthPath
+                                       toPath:targetPath
+                                     duration:&dur
+                                        bytes:&len];
+    SLLog(@"pipeline write-back %@ len=%lu dur=%.2f", ok ? @"ok" : @"失败",
+          (unsigned long)len, dur);
+    if (completion) completion(ok);
 }
 
 @end

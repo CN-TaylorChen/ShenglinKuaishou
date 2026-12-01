@@ -3,6 +3,7 @@
 
 #import "AWECAAudioReplacer.h"
 #import "AWECAUtils.h"
+#import "SLKSAudioWriter.h"
 
 #define kAWECATTSAudioPath @"AWECATTSAudioPath"
 
@@ -131,6 +132,8 @@
 #pragma mark - 执行替换
 
 - (BOOL)replaceAudioAtPath:(NSString *)targetPath {
+    self.lastWriteOK = NO;
+    self.lastWrittenDuration = 0;
     if (!self.enabled || !self.replacementAudioPath) {
         return NO;
     }
@@ -145,20 +148,32 @@
     // 那些已打开的句柄仍指向被删掉的旧 inode，读出来还是原声（日志 replace ok 却无效）。
     // dataWithContentsOfFile + writeToFile(atomically:NO) 直接截断写回同一 inode，
     // 已打开的句柄读到的就是新内容。
-    NSData *data = [NSData dataWithContentsOfFile:self.replacementAudioPath];
-    if (!data.length) return NO;
 
-    // 目标不存在时先创建空文件（writeToFile 会自动建），存在时直接覆写，不 remove。
-    BOOL ok = [data writeToFile:targetPath atomically:NO];
-    if (!ok) {
-        // 极少数情况（只读 / 目录被锁）回退到先建目录再写
-        NSLog(@"AWECA-REPLACE: 就地写失败，回退 create %@", targetPath.lastPathComponent);
-        [[NSFileManager defaultManager] createDirectoryAtPath:[targetPath stringByDeletingLastPathComponent]
-                                  withIntermediateDirectories:YES attributes:nil error:nil];
-        ok = [data writeToFile:targetPath atomically:NO];
+    // v0.1.5：快手（KMP 录音器）落盘的是 ADTS 裸流 .aac，声临合成的是 m4a（MP4 容器）。
+    // 字节直接对拷 → 快手按 ADTS 解帧失败，表现就是「replace ok 但发出去还是原声/无声」。
+    // 交给 SLKSAudioWriter：嗅探目标容器，是 ADTS 就先转成 16k 单声道 AAC-LC 再就地覆写。
+    double dur = 0;
+    NSUInteger len = 0;
+    BOOL ok = [SLKSAudioWriter writeAudioFile:self.replacementAudioPath
+                                       toPath:targetPath
+                                     duration:&dur
+                                        bytes:&len];
+    NSLog(@"AWECA-REPLACE: in-place %@ len=%lu ok=%d dur=%.2f",
+          targetPath.lastPathComponent, (unsigned long)len, ok ? 1 : 0, dur);
+
+    if (ok) {
+        // 自检：读回头 4 字节，确认落下去的确实是快手能解的帧
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:targetPath];
+        NSData *head = fh ? [fh readDataOfLength:4] : nil;
+        @try { [fh closeFile]; } @catch (NSException *e) {}
+        const UInt8 *b = head.bytes;
+        NSLog(@"AWECA-REPLACE: verify head=%02X%02X%02X%02X adts=%d",
+              head.length > 0 ? b[0] : 0, head.length > 1 ? b[1] : 0,
+              head.length > 2 ? b[2] : 0, head.length > 3 ? b[3] : 0,
+              [SLKSAudioWriter isADTSData:head] ? 1 : 0);
     }
-    NSLog(@"AWECA-REPLACE: in-place %@ len=%lu ok=%d", targetPath.lastPathComponent,
-          (unsigned long)data.length, ok ? 1 : 0);
+    self.lastWriteOK = ok;
+    self.lastWrittenDuration = ok ? dur : 0;
     return ok;
 }
 
