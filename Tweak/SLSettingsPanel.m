@@ -542,7 +542,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         tf.keyboardType = UIKeyboardTypeDecimalPad;
     }];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    weak typeof(self) weakSelf = self;
+    __weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *t = [ac.textFields.firstObject.text stringByReplacingOccurrencesOfString:@"x" withString:@""];
         float v = t.floatValue;
@@ -664,7 +664,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];
-    weak typeof(self) weakSelf = self;
+    __weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         UITextField *tf = ac.textFields.firstObject;
