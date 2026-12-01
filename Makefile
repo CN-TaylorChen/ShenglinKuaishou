@@ -40,7 +40,7 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/AWECADownloadManager.m \
 	Tweak/AWECATOSUploader.m
 
-ShenglinKuaishou_CFLAGS = -fobjc-arc -DSL_VERSION_STR='"$(PACKAGE_VERSION)"'
+ShenglinKuaishou_CFLAGS = -fobjc-arc '-DSL_VERSION_STR=@"$(PACKAGE_VERSION)"'
 ShenglinKuaishou_LDFLAGS = -Xlinker -not_for_dyld_shared_cache
 ShenglinKuaishou_FRAMEWORKS = UIKit Foundation AVFoundation CoreAudio CoreMedia AudioToolbox UniformTypeIdentifiers SafariServices PhotosUI
 ShenglinKuaishou_LIBRARIES = objc
