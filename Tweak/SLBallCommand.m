@@ -116,10 +116,27 @@ static NSString *SLViewTexts(UIView *v) {
 
 static BOOL SLLooksLikeSend(id sender) {
     if (![sender isKindOfClass:[UIView class]]) return NO;
-    NSString *t = [[SLViewTexts((UIView *)sender) lowercaseString] copy];
-    if (!t.length) return NO;
-    return ([t containsString:@"发送"] || [t containsString:@"发布"] ||
-            [t containsString:@"send"] || [t containsString:@"post"]);
+    // 命中点可能是发送键里的图标 / 文字 label，往上三层一起看
+    UIView *v = (UIView *)sender;
+    for (int depth = 0; v && depth < 3; depth++, v = v.superview) {
+        NSString *t = [[SLViewTexts(v) lowercaseString] copy];
+        if (t.length && ([t containsString:@"发送"] || [t containsString:@"发布"] ||
+                         [t containsString:@"send"] || [t containsString:@"post"])) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL SLLooksLikeSendClass(id sender) {
+    if (![sender isKindOfClass:[UIView class]]) return NO;
+    UIView *v = (UIView *)sender;
+    for (int depth = 0; v && depth < 3; depth++, v = v.superview) {
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn rangeOfString:@"Send" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cn rangeOfString:@"Submit" options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
 }
 
 static __weak UIView *sSLLastInputView = nil;
@@ -139,25 +156,67 @@ static void SLWriteBackText(id input, NSString *text) {
     });
 }
 
+// 触发一次口令：清空输入 → 合成 → 弹试听；失败把原文回填，这条不发
+static BOOL SLTakeOverCommand(id input, NSString *raw) {
+    NSString *cmdText = SLCommandText(raw);
+    if (!cmdText.length || !input) return NO;
+    if (sSLSendingCommand) return NO;
+    sSLSendingCommand = YES;
+    @try {
+        if (!SLBallErase(input, raw.length)) SLWriteBackText(input, @"");
+    } @finally {
+        sSLSendingCommand = NO;
+    }
+    SLLog(@"SL-MOMO: 发送拦截 -> 合成口令 len=%lu text=%@", (unsigned long)cmdText.length, cmdText);
+    SLQuickTTSFromTextWithRestore(cmdText, ^{
+        SLLog(@"SL-MOMO: 合成失败，文字回填输入框，不发送");
+        SLWriteBackText(input, raw);
+    });
+    return YES;
+}
+
+static IMP sSLOrigAppSendEvent = NULL;
+
+// 快手的发送键常常是自绘 view + 手势，根本不走 sendAction，
+// 所以在 UIApplication sendEvent: 这一层按「点击落点」再兜一次。
+static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
+    @try {
+        if (event && event.type == UIEventTypeTouches && sSLLastInputView && !sSLSendingCommand) {
+            NSString *raw = SLBallRawText(sSLLastInputView);
+            if (SLCommandText(raw).length) {
+                for (UITouch *t in event.allTouches) {
+                    if (t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) continue;
+                    UIWindow *w = t.window;
+                    if (!w) continue;
+                    CGPoint p = [t locationInView:w];
+                    UIView *hit = [w hitTest:p withEvent:event];
+                    if (!hit) continue;
+                    BOOL sendish = SLLooksLikeSend(hit) || SLLooksLikeSendClass(hit);
+                    SLLog(@"SL-MOMO: tap hit=%@ sendish=%d texts=%@",
+                          NSStringFromClass([hit class]), sendish ? 1 : 0,
+                          [(SLViewTexts(hit) ?: @"") stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
+                    if (sendish && SLTakeOverCommand(sSLLastInputView, raw)) {
+                        return;   // 不调原实现 → 这次点击被吞掉
+                    }
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        SLLog(@"SL-MOMO: sendEvent 异常 %@", e.reason);
+    }
+    if (sSLOrigAppSendEvent) ((void (*)(id, SEL, UIEvent *))sSLOrigAppSendEvent)(self, _cmd, event);
+}
+
 static BOOL hook_appSendAction(id self, SEL _cmd, SEL action, id target, id sender, id event) {
     @try {
-        if (!sSLSendingCommand && sSLLastInputView && SLLooksLikeSend(sender)) {
+        if (sSLLastInputView) {
             NSString *raw = SLBallRawText(sSLLastInputView);
-            NSString *cmdText = SLCommandText(raw);
-            if (cmdText.length) {
-                id input = sSLLastInputView;
-                sSLSendingCommand = YES;
-                @try {
-                    if (!SLBallErase(input, raw.length)) SLWriteBackText(input, @"");
-                } @finally {
-                    sSLSendingCommand = NO;
+            if (SLCommandText(raw).length) {
+                SLLog(@"SL-MOMO: sendAction sender=%@ texts=%@", NSStringFromClass([sender class]),
+                      [(SLViewTexts((UIView *)sender) ?: @"") stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
+                if (SLLooksLikeSend(sender) || SLLooksLikeSendClass(sender)) {
+                    if (SLTakeOverCommand(sSLLastInputView, raw)) return NO;   // 吞掉这次发送
                 }
-                SLLog(@"SL-MOMO: 发送拦截 -> 合成口令 len=%lu text=%@", (unsigned long)cmdText.length, cmdText);
-                SLQuickTTSFromTextWithRestore(cmdText, ^{
-                    SLLog(@"SL-MOMO: 合成失败，文字回填输入框，不发送");
-                    SLWriteBackText(input, raw);
-                });
-                return NO;   // 吞掉这次发送
             }
         }
     } @catch (NSException *e) {
@@ -255,7 +314,14 @@ void SLBallCommandStart(void) {
             if (m) {
                 sSLOrigAppSend = method_getImplementation(m);
                 method_setImplementation(m, (IMP)hook_appSendAction);
-                SLLog(@"SL-MOMO: 发送拦截已挂");
+                SLLog(@"SL-MOMO: 发送拦截已挂 (sendAction)");
+            }
+            SEL evSel = @selector(sendEvent:);
+            Method em = class_getInstanceMethod([UIApplication class], evSel);
+            if (em) {
+                sSLOrigAppSendEvent = method_getImplementation(em);
+                method_setImplementation(em, (IMP)hook_appSendEvent);
+                SLLog(@"SL-MOMO: 发送拦截已挂 (sendEvent)");
             }
         } @catch (NSException *e) {
             SLLog(@"SL-MOMO: 发送拦截装配失败 %@", e.reason);

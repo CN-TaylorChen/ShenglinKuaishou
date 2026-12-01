@@ -18,6 +18,7 @@ typedef struct {
     const UInt8 *pcm;
     UInt32 totalFrames;
     UInt32 pos;
+    UInt32 channels;   // v0.1.9：喂数据必须按真实声道算步长，不然双声道会被腰斩
 } SLKSFeed;
 
 typedef struct {
@@ -55,10 +56,12 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     UInt32 want = *ioPackets;
     UInt32 avail = s->totalFrames - s->pos;
     UInt32 give = want < avail ? want : avail;
+    UInt32 ch = s->channels ? s->channels : 1;
+    UInt32 bpf = 2 * ch;
     ioData->mNumberBuffers = 1;
-    ioData->mBuffers[0].mNumberChannels = 1;
-    ioData->mBuffers[0].mDataByteSize = give * 2;
-    ioData->mBuffers[0].mData = (void *)(s->pcm + s->pos * 2);
+    ioData->mBuffers[0].mNumberChannels = ch;
+    ioData->mBuffers[0].mDataByteSize = give * bpf;
+    ioData->mBuffers[0].mData = (void *)(s->pcm + s->pos * bpf);
     s->pos += give;
     *ioPackets = give;
     if (outDesc) *outDesc = NULL;
@@ -213,6 +216,7 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
     feed.pcm = (const UInt8 *)pcm.bytes;
     feed.totalFrames = (UInt32)(pcm.length / (2 * channels));
     feed.pos = 0;
+    feed.channels = channels;
 
     const UInt32 maxPackets = 32;
     const UInt32 bufSize = 1024 * maxPackets;
@@ -420,7 +424,9 @@ static OSStatus SLKSFeedProc(AudioConverterRef conv,
         NSData *adts = [NSData dataWithContentsOfFile:tmp];
         SLLog(@"SLKS-WRITER: 尝试 %.0f/%u -> %luB 回验 %.2fs / %.2fs",
               r, (unsigned)ch, (unsigned long)adts.length, check, d);
-        if (check >= 0.2 && adts.length > 16) {
+        // 时长也要对得上：编出来只有一半长度说明喂数据/参数不对，宁可不写
+        double expect = d > 0 ? d : 0;
+        if (check >= 0.2 && adts.length > 16 && (expect <= 0 || check >= expect * 0.85)) {
             good = adts;
             goodDur = check;
             break;
