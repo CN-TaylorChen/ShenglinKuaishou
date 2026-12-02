@@ -26,7 +26,6 @@
 #import "AWECAAudioReplacer.h"
 #import "AWECADownloadManager.h"
 #import "SLWatchOnce.h"
-#import "SLProfile.h"
 #import "SLBackupActions.h"
 
 // v0.4.71：语速/音量改用右侧「数值 + 细轨滑块」，行高仍 44pt、跟开关同一列。
@@ -69,7 +68,6 @@ static UIImage *SLThinSliderThumb(void) {
 @end
 
 #define kSLEnabledKey @"SLEnhanceEnabled"
-#define kSLVisitStealthKey @"SLVisitStealth"   // v0.1.29：访客隐身
 // 与 control 的 Version 保持一致（0.5.0）。原来写死 1.0.0，设置页标题栏一直显示旧号。
 #ifndef SL_VERSION_STR
 #define SL_VERSION_STR @"?"        // 兜底：Makefile 会从 control 传真实版本进来
@@ -272,22 +270,21 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
     (void)tv;
-    // 抖音版：音色与合成 / 主页外观 / 其它。运行日志固定在最后一组最后一行。
-    return 3;
+    // v0.2.0：音色与合成 / 其它。主页外观（主页伪装、访客隐身）整组删除。
+    return 2;
 }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
     (void)tv;
     // 音色与合成：评论开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 语音包
     if (section == 0) return 9;    // v0.1.20：私聊录音转语音整个删掉，开关也撤掉
-    if (section == 1) return 2;   // 主页外观：主页伪装 + 访客隐身
-    if (section == 2) return 5;   // 其它：悬浮球图标 + API 凭证 + 导出备份 + 从文件还原 + 运行日志
+    if (section == 1) return 5;   // 其它：悬浮球图标 + API 凭证 + 导出备份 + 从文件还原 + 运行日志
     return 0;
 }
 
 - (NSString *)sl_headerForSection:(NSInteger)section {
-    if (section < 0 || section > 2) return @"";
-    return @[@"音色与合成", @"主页外观", @"其它"][section];
+    if (section < 0 || section > 1) return @"";
+    return @[@"音色与合成", @"其它"][section];
 }
 
 - (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)section {
@@ -417,30 +414,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         return cell;
     }
 
-    if (ip.section == 1) {                     // 主页外观
-        if (ip.row == 1) {
-            cell.textLabel.text = @"访客隐身";
-            UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
-            sw.on = [[NSUserDefaults standardUserDefaults] boolForKey:kSLVisitStealthKey];
-            [sw addTarget:self action:@selector(sl_stealthChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            return cell;
-        }
-        cell.textLabel.text = @"主页伪装";
-        NSInteger filled = SLProfileFilledCount();
-        if (!SLProfileEnabled()) {
-            cell.detailTextLabel.text = @"关闭";
-        } else {
-            cell.detailTextLabel.text = filled
-                ? [NSString stringWithFormat:@"已开 · %ld 项", (long)filled]
-                : @"已开 · 未填";
-        }
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
-    }
-
-    if (ip.section == 2) {                     // 其它
+    if (ip.section == 1) {                     // 其它
         if (ip.row == 0) {
             cell.textLabel.text = @"悬浮球图标";
             cell.detailTextLabel.text = SLFloatIconSummary();
@@ -480,7 +454,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
 
-    // 2 段结构 —— 音色与合成（含音频来源）/ 其它
+    // 2 段结构 —— 音色与合成 / 其它
     if (ip.section == 0) {                                  // 音色与合成
         if (ip.row == 1) {                                  // 合成口令
             [self sl_editCommandWord];
@@ -514,13 +488,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         return;                                                  // 0 是开关，1 口令，2 是分段控件
     }
 
-    if (ip.section == 1) {                                  // 主页外观
-        if (ip.row != 0) return;                            // 1 是开关，不走跳转
-        [self.navigationController pushViewController:[[SLProfileEditorController alloc] init] animated:YES];
-        return;
-    }
-
-    if (ip.section == 2) {                                  // 其它
+    if (ip.section == 1) {                                  // 其它
         if (ip.row == 0) {                                  // 悬浮球图标
             [self.navigationController pushViewController:[[SLFloatIconController alloc] init] animated:YES];
             return;
@@ -710,14 +678,6 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         [weakSelf.tableView reloadData];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)sl_stealthChanged:(UISwitch *)sw {
-    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    [d setBool:sw.on forKey:kSLVisitStealthKey];
-    [d synchronize];
-    SLLog(@"SETTINGS 访客隐身 -> %@", sw.on ? @"开（进别人主页不记录）" : @"关");
-    [AWECAUtils showToast:sw.on ? @"访客隐身已开：你看别人不留痕" : @"访客隐身已关" duration:1.5];
 }
 
 - (void)sl_powerChanged:(UISwitch *)sw {
