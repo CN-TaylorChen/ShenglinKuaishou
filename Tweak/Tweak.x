@@ -799,43 +799,6 @@ static void SLVisitLogStack(NSString *tag) {
     for (NSUInteger i = 1; i < n; i++) SLLog(@"VISIT 栈 %@ [%lu] %@", tag, (unsigned long)i, st[i]);
 }
 
-static BOOL SLVisitSelShouldGate(NSString *name) {
-    NSString *low = name.lowercaseString;
-    if ([low hasPrefix:@"set"] || [low hasPrefix:@"init"] || [low hasPrefix:@"_"]) return NO;
-    return [low containsString:@"visit"];
-}
-
-static void SLVisitGateClass(Class cls, NSString *tag, NSInteger *budget) {
-    if (!cls) return;
-    unsigned int count = 0;
-    Method *ms = class_copyMethodList(cls, &count);
-    NSInteger hooked = 0;
-    for (unsigned int i = 0; i < count; i++) {
-        SEL sel = method_getName(ms[i]);
-        NSString *name = NSStringFromSelector(sel);
-        if (!SLVisitSelShouldGate(name)) continue;
-        NSMethodSignature *sig = [cls instanceMethodSignatureForSelector:sel];
-        if (!sig) continue;
-        const char *rt = sig.methodReturnType;
-        if (!rt || rt[0] != 'v') continue;   // 只碰 void，避免返回值被改坏
-        IMP orig = method_getImplementation(ms[i]);
-        NSString *selName = name;
-        method_setImplementation(ms[i], imp_implementationWithBlock(^void(id self_, id a1, id a2, id a3, id a4, id a5) {
-            BOOL stealth = SLVisitStealthOn();
-            if (*budget > 0) {
-                (*budget)--;
-                SLLog(@"VISIT 闸门 %@ -%@（隐身=%@）", tag, selName, stealth ? @"开" : @"关");
-                SLVisitLogStack([tag stringByAppendingFormat:@" -%@", selName]);
-            }
-            if (stealth) return;               // 隐身：不执行原实现
-            ((void (*)(id, SEL, id, id, id, id, id))orig)(self_, sel, a1, a2, a3, a4, a5);
-        }));
-        hooked++;
-    }
-    if (ms) free(ms);
-    if (hooked > 0) SLLog(@"VISIT 闸门 %@：挂 %ld 个方法", tag, (long)hooked);
-}
-
 static BOOL SLVisitStealthOn(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"SLVisitStealth"];
 }
@@ -899,41 +862,8 @@ static void SLVisitStealthInstall(void) {
         SLLog(@"VISIT 隐身：没找到 KSKNSBatchVisitDetailPackage.initWithVisitDetailPackage:");
     }
 
-    static NSInteger gateBudget = 40;
-    // 1) 名字带 Visit 的类整族套闸门
-    {
-        int n = objc_getClassList(NULL, 0);
-        if (n > 0) {
-            Class *all = (Class *)calloc(sizeof(Class), (size_t)n);
-            n = objc_getClassList(all, n);
-            for (int i = 0; i < n; i++) {
-                Class c = all[i];
-                NSString *cn = NSStringFromClass(c);
-                if (cn.length == 0) continue;
-                if ([cn hasPrefix:@"KSU"] || [cn hasPrefix:@"KSKNS"] || [cn containsString:@"Visit"] ||
-                    [cn containsString:@"Visitor"]) {
-                    SLVisitGateClass(c, cn, &gateBudget);
-                }
-            }
-            free(all);
-        }
-    }
-    // 2) KSSocialLog 家族（日志类，KSSocialLogProfileContext -visit 就在这里）
-    {
-        int n = objc_getClassList(NULL, 0);
-        if (n > 0) {
-            Class *all = (Class *)calloc(sizeof(Class), (size_t)n);
-            n = objc_getClassList(all, n);
-            for (int i = 0; i < n; i++) {
-                NSString *cn = NSStringFromClass(all[i]);
-                if ([cn containsString:@"SocialLog"]) SLVisitGateClass(all[i], cn, &gateBudget);
-            }
-            free(all);
-        }
-    }
-    // 3) KSProfileProcessor：主页业务处理器，把带 visit 的 void 方法也套上
-    SLVisitGateClass(NSClassFromString(@"KSProfileProcessor"), @"KSProfileProcessor", &gateBudget);
-
+    // v0.1.32：撤掉泛化闸门（v0.1.31 用它直接闪退，5 个 id 参数转发会把带 double/struct
+    // 参数的 visit 方法调坏）。只保留最确定的一个点。
     // 4) KSUProfilePackage 的 visitedUid：这是 KNS 包（走自有 socket，不走 NSURLSession，
     //    所以上一版在 URL 层永远看不到）。隐身时把它打成 0，服务端就认不出「谁在访问」。
     {
@@ -943,10 +873,11 @@ static void SLVisitStealthInstall(void) {
         if (um) {
             IMP uorig = method_getImplementation(um);
             method_setImplementation(um, imp_implementationWithBlock(^void(id self_, long long uid) {
-                BOOL stealth = SLVisitStealthOn();
-                SLLog(@"VISIT KSUProfilePackage visitedUid=%lld 隐身=%@", uid, stealth ? @"开" : @"关");
+                BOOL stealth = NO;
+                @try { stealth = SLVisitStealthOn(); } @catch (NSException *e) { stealth = NO; }
+                SLLog(@"VISIT KSUProfilePackage visitedUid=%lld 隐身=%@", uid, (NSString *)(stealth ? @"开" : @"关"));
                 SLVisitLogStack(@"setVisitedUid");
-                ((void (*)(id, SEL, long long))uorig)(self_, usel, stealth ? 0 : uid);
+                ((void (*)(id, SEL, long long))uorig)(self_, usel, stealth ? (long long)0 : uid);
             }));
             SLLog(@"VISIT 隐身：已挂 KSUProfilePackage.setVisitedUid");
         } else {
@@ -1024,7 +955,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.31 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.32 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
