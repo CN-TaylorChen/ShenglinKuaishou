@@ -256,7 +256,7 @@ static NSString *AWECATrimStr(NSString *s) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
     if (section == 0) return 2;                       // 火山：App ID + API Key
-    if (section == 1) return 1;                       // Fish：API Key
+    if (section == 1) return 2;                       // Fish：API Key + 模型
     if (section == 3) return 2;                       // 备份：导出 / 还原
     return 1 + (_advancedExpanded ? 5 : 0);   // 高级：1 个折叠行 + 5 个字段（TOS 4 个 + 识别资源 ID）
 }
@@ -286,7 +286,7 @@ static NSString *AWECATrimStr(NSString *s) {
 
 - (NSString *)aweca_footerForSection:(NSInteger)section {
     if (section == 0) return @"控制台 → API Key 管理获取，仅存本机";
-    if (section == 1) return @"Fish Audio 官网 → 左侧「开发者」 → 创建 API 密钥";
+    if (section == 1) return @"Key 在 Fish Audio 官网 → 左侧「开发者」 → 创建 API 密钥\n模型决定音质与价格，免费档只能用 s2.1-pro-free；s1 的情绪标签是圆括号";
     if (section == 3) return @"备份含密钥与当前音色，不含音色库与情绪勾选\n还原只覆盖同名字段，其他设置保持不变";
     // v0.4.9.1：原句用「；」串了三件事，一行读不下来；按分号拆行，句末不再加句号
     return @"对象存储（TOS）用于「语音转音色」功能的音频存储\n音频上传至存储桶后，再执行音色替换处理\n识别资源 ID 留空即标准版，一般不需要修改";
@@ -334,6 +334,21 @@ static NSString *AWECATrimStr(NSString *s) {
             cell.textLabel.text = @"从文件还原";
             cell.detailTextLabel.text = @"选 .json";
         }
+        return cell;
+    }
+
+    // v0.1.23：Fish 模型行 —— 右侧直接显示当前档位，点开四选一
+    if (indexPath.section == 1 && indexPath.row == 1) {
+        static NSString *modelId = @"fishmodel";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:modelId];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:modelId];
+        cell.textLabel.text = @"模型";
+        cell.textLabel.font = [UIFont systemFontOfSize:14];
+        cell.textLabel.textColor = [UIColor labelColor];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:13];
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.text = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
 
@@ -406,11 +421,108 @@ static NSString *AWECATrimStr(NSString *s) {
         else [self aweca_pickBackup];
         return;
     }
+    if (indexPath.section == 1 && indexPath.row == 1) {
+        [self aweca_pickFishModel];
+        return;
+    }
     if (indexPath.section == 2 && indexPath.row == 0) {
         _advancedExpanded = !_advancedExpanded;
         [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
                       withRowAnimation:UITableViewRowAnimationAutomatic];
     }
+}
+
+#pragma mark - Fish 模型（v0.1.23）
+
+- (void)aweca_pickFishModel {
+    NSArray *opts = @[@"s2.1-pro-free", @"s2.1-pro", @"s2-pro", @"s1"];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择模型"
+                                                                   message:@"免费档只能用 s2.1-pro-free"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *m in opts) {
+        NSString *title = m;
+        if ([m isEqualToString:@"s2.1-pro-free"]) title = @"s2.1-pro-free（免费档）";
+        else if ([m isEqualToString:@"s1"]) title = @"s1（旧版，情绪标签用圆括号）";
+        BOOL cur = [_mgr.fishModel isEqualToString:m] || (!_mgr.fishModel.length && [m isEqualToString:@"s2.1-pro-free"]);
+        [sheet addAction:[UIAlertAction actionWithTitle:(cur ? [title stringByAppendingString:@"  ✓"] : title)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) { [self aweca_setFishModel:m]; }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    // iPad / 分页样式兜底，避免 actionSheet 无锚点
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:1]];
+    sheet.popoverPresentationController.sourceView = cell ?: self.view;
+    sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectMake(self.view.bounds.size.width / 2,
+                                                                                    self.view.bounds.size.height / 2, 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// [开心] -> (开心)：只换最外层那一对括号，中间内容不动
+static NSString *SLAwecaConvertEmotionTag(NSString *s, BOOL toParen) {
+    if (![s isKindOfClass:[NSString class]] || s.length < 2) return s;
+    unichar first = [s characterAtIndex:0];
+    unichar last = [s characterAtIndex:s.length - 1];
+    if (toParen && first == '[' && last == ']') {
+        return [NSString stringWithFormat:@"(%@)", [s substringWithRange:NSMakeRange(1, s.length - 2)]];
+    }
+    if (!toParen && first == '(' && last == ')') {
+        return [NSString stringWithFormat:@"[%@]", [s substringWithRange:NSMakeRange(1, s.length - 2)]];
+    }
+    return s;
+}
+
+- (void)aweca_convertEmotionTagsToParen:(BOOL)toParen {
+    NSMutableArray *all = [_mgr.fishEmotionAll mutableCopy];
+    if (!all.count) return;
+    NSUInteger changed = 0;
+    for (NSUInteger i = 0; i < all.count; i++) {
+        NSString *old = all[i];
+        NSString *neo = SLAwecaConvertEmotionTag(old, toParen);
+        if (![neo isEqualToString:old]) { all[i] = neo; changed++; }
+    }
+    if (changed) {
+        _mgr.fishEmotionAll = all;
+        [_mgr saveConfig];
+    }
+    SLLog(@"FISH 情绪标签转换 -> %@，改了 %lu 条", toParen ? @"圆括号" : @"方括号", (unsigned long)changed);
+}
+
+- (void)aweca_setFishModel:(NSString *)m {
+    NSString *old = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
+    if ([m isEqualToString:old]) return;
+
+    if ([m isEqualToString:@"s1"]) {
+        NSString *msg = @"s1 的情绪标签要用圆括号，当前标签是方括号。\n要不要把现有标签一起转过去？";
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"切换到 s1 模型"
+                                                                  message:msg
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakSelf = self;
+        [a addAction:[UIAlertAction actionWithTitle:@"自动转换" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+            __strong typeof(weakSelf) self2 = weakSelf;
+            [self2 aweca_convertEmotionTagsToParen:YES];
+            [self2 aweca_applyFishModel:m];
+        }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"保持原样" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+            __strong typeof(weakSelf) self2 = weakSelf;
+            [self2 aweca_applyFishModel:m];
+        }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+
+    // 从 s1 切回 s2.x：顺手把圆括号换回方括号（不改也能用，但统一更省心）
+    if ([old isEqualToString:@"s1"]) [self aweca_convertEmotionTagsToParen:NO];
+    [self aweca_applyFishModel:m];
+}
+
+- (void)aweca_applyFishModel:(NSString *)m {
+    _mgr.fishModel = m ?: @"s2.1-pro-free";
+    [_mgr saveConfig];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+    [AWECAUtils showToast:[NSString stringWithFormat:@"模型：%@", _mgr.fishModel] duration:1.6];
+    SLLog(@"FISH 模型切换 -> %@", _mgr.fishModel);
 }
 
 #pragma mark - 备份 / 还原

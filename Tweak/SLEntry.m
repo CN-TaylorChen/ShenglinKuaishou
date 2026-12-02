@@ -3982,13 +3982,18 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
 
     UIColor *hairColor = [[UIColor whiteColor] colorWithAlphaComponent:0.62];
 
+    // v0.1.23：左右镜像时三颗球的「上下顺序」也要一致 —— 原来 deg 一律用 +spread，
+    // 右边缘（base=180）相当于把整条弧上下翻了一遍：左边时「设置」在最下面，右边时跑到最上面。
+    // 看着就是「左右不一样」。朝左/朝上时把展开方向取反，图标从上到下永远是 引擎 / 语音包 / 设置。
+    CGFloat spreadSign = (base == 180 || base == 270) ? -1.0 : 1.0;
+
     for (NSInteger i = 0; i < 3; i++) {
-        CGFloat deg = base + (i - 1) * kSLFanSpread;
+        CGFloat deg = base + spreadSign * (i - 1) * kSLFanSpread;
         CGFloat rad = deg * (CGFloat)M_PI / 180.0;
         CGPoint c = CGPointMake(center.x + kSLFanRadius * cos(rad),
                                 center.y + kSLFanRadius * sin(rad));
         c.x = MIN(MAX(c.x, kSLFanBall / 2 + 8), hostSize.width - kSLFanBall / 2 - 8);
-        c.y = MIN(MAX(c.y, kSLFanBall / 2 + 8), hostSize.height - kSLFanBall / 2 - 46);
+        c.y = MIN(MAX(c.y, kSLFanBall / 2 + 8), hostSize.height - kSLFanBall / 2 - 8);
 
         // 球体：毛玻璃（跟主球同一套材质）+ 白色细高光 + 投影，浅色聊天背景上也看得见
         UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(c.x - kSLFanBall / 2, c.y - kSLFanBall / 2, kSLFanBall, kSLFanBall)];
@@ -4062,7 +4067,6 @@ static UIImage *SLFanSymbol(NSString *name, CGFloat pt) {
         arc.opacity = 0.0;
         [ball.layer addSublayer:arc];
 
-        [self addSubview:ball];
         [self addSubview:ball];
         [_balls addObject:ball];
         [_tints addObject:tint];
