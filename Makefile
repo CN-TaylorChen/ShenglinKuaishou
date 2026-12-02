@@ -17,7 +17,6 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/SLPrefs.m \
 	Tweak/SLLogViewController.m \
 	Tweak/SLWatchOnce.m \
-	Tweak/SLProfile.m \
 	Tweak/SLBallCommand.m \
 	Tweak/SLAPIBackup.m \
 	Tweak/SLBackupActions.m \
