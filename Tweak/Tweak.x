@@ -783,6 +783,58 @@ static void SLProbeInstallProfileHook(void) {
 // 前者是主页 VC 自己的「有效访问」记录，后者是 (url, 时间戳) 的访问明细包（服务端靠它算访客）。
 // 这一版先做两件事：把调用点全部记下来；开关打开时把 log* 那两个直接掐掉，看 KNS 包还发不发。
 
+// ---- v0.1.31：泛化闸门 ----
+// 上一版证明两个 log* 与 KSKNS 包都不是真正上报点；这一版改成「按类名+方法名泛化拦截」：
+// 凡是类名带 Visit/Visitor 或属于 KSSocialLog 家族，把里面签名为 void、名字含 visit 的方法
+// 统一套一个闸门：开关打开时直接不执行原实现。另外把 KSUProfilePackage 的 visitedUid 打 0。
+
+static NSInteger gSLVisitStackBudget = 3;
+
+static void SLVisitLogStack(NSString *tag) {
+    if (gSLVisitStackBudget <= 0) return;
+    gSLVisitStackBudget--;
+    NSArray<NSString *> *st = [NSThread callStackSymbols];
+    NSUInteger n = MIN((NSUInteger)8, st.count);
+    for (NSUInteger i = 1; i < n; i++) SLLog(@"VISIT 栈 %@ [%lu] %@", tag, (unsigned long)i, st[i]);
+}
+
+static BOOL SLVisitSelShouldGate(NSString *name) {
+    NSString *low = name.lowercaseString;
+    if ([low hasPrefix:@"set"] || [low hasPrefix:@"init"] || [low hasPrefix:@"_"]) return NO;
+    return [low containsString:@"visit"];
+}
+
+static void SLVisitGateClass(Class cls, NSString *tag, NSInteger *budget) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *ms = class_copyMethodList(cls, &count);
+    NSInteger hooked = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        SEL sel = method_getName(ms[i]);
+        NSString *name = NSStringFromSelector(sel);
+        if (!SLVisitSelShouldGate(name)) continue;
+        NSMethodSignature *sig = [cls instanceMethodSignatureForSelector:sel];
+        if (!sig) continue;
+        const char *rt = sig.methodReturnType;
+        if (!rt || rt[0] != 'v') continue;   // 只碰 void，避免返回值被改坏
+        IMP orig = method_getImplementation(ms[i]);
+        NSString *selName = name;
+        method_setImplementation(ms[i], imp_implementationWithBlock(^void(id self_, id a1, id a2, id a3, id a4, id a5) {
+            BOOL stealth = SLVisitStealthOn();
+            if (*budget > 0) {
+                (*budget)--;
+                SLLog(@"VISIT 闸门 %@ -%@（隐身=%@）", tag, selName, stealth ? @"开" : @"关");
+                SLVisitLogStack([tag stringByAppendingFormat:@" -%@", selName]);
+            }
+            if (stealth) return;               // 隐身：不执行原实现
+            ((void (*)(id, SEL, id, id, id, id, id))orig)(self_, sel, a1, a2, a3, a4, a5);
+        }));
+        hooked++;
+    }
+    if (ms) free(ms);
+    if (hooked > 0) SLLog(@"VISIT 闸门 %@：挂 %ld 个方法", tag, (long)hooked);
+}
+
 static BOOL SLVisitStealthOn(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"SLVisitStealth"];
 }
@@ -845,6 +897,61 @@ static void SLVisitStealthInstall(void) {
     } else {
         SLLog(@"VISIT 隐身：没找到 KSKNSBatchVisitDetailPackage.initWithVisitDetailPackage:");
     }
+
+    static NSInteger gateBudget = 40;
+    // 1) 名字带 Visit 的类整族套闸门
+    {
+        int n = objc_getClassList(NULL, 0);
+        if (n > 0) {
+            Class *all = (Class *)calloc(sizeof(Class), (size_t)n);
+            n = objc_getClassList(all, n);
+            for (int i = 0; i < n; i++) {
+                Class c = all[i];
+                NSString *cn = NSStringFromClass(c);
+                if (cn.length == 0) continue;
+                if ([cn hasPrefix:@"KSU"] || [cn hasPrefix:@"KSKNS"] || [cn containsString:@"Visit"] ||
+                    [cn containsString:@"Visitor"]) {
+                    SLVisitGateClass(c, cn, &gateBudget);
+                }
+            }
+            free(all);
+        }
+    }
+    // 2) KSSocialLog 家族（日志类，KSSocialLogProfileContext -visit 就在这里）
+    {
+        int n = objc_getClassList(NULL, 0);
+        if (n > 0) {
+            Class *all = (Class *)calloc(sizeof(Class), (size_t)n);
+            n = objc_getClassList(all, n);
+            for (int i = 0; i < n; i++) {
+                NSString *cn = NSStringFromClass(all[i]);
+                if ([cn containsString:@"SocialLog"]) SLVisitGateClass(all[i], cn, &gateBudget);
+            }
+            free(all);
+        }
+    }
+    // 3) KSProfileProcessor：主页业务处理器，把带 visit 的 void 方法也套上
+    SLVisitGateClass(NSClassFromString(@"KSProfileProcessor"), @"KSProfileProcessor", &gateBudget);
+
+    // 4) KSUProfilePackage 的 visitedUid：这是 KNS 包（走自有 socket，不走 NSURLSession，
+    //    所以上一版在 URL 层永远看不到）。隐身时把它打成 0，服务端就认不出「谁在访问」。
+    {
+        Class upp = NSClassFromString(@"KSUProfilePackage");
+        SEL usel = NSSelectorFromString(@"setVisitedUid:");
+        Method um = upp ? class_getInstanceMethod(upp, usel) : NULL;
+        if (um) {
+            IMP uorig = method_getImplementation(um);
+            method_setImplementation(um, imp_implementationWithBlock(^void(id self_, long long uid) {
+                BOOL stealth = SLVisitStealthOn();
+                SLLog(@"VISIT KSUProfilePackage visitedUid=%lld 隐身=%@", uid, stealth ? @"开" : @"关");
+                SLVisitLogStack(@"setVisitedUid");
+                ((void (*)(id, SEL, long long))uorig)(self_, usel, stealth ? 0 : uid);
+            }));
+            SLLog(@"VISIT 隐身：已挂 KSUProfilePackage.setVisitedUid");
+        } else {
+            SLLog(@"VISIT 隐身：没找到 KSUProfilePackage.setVisitedUid:");
+        }
+    }
 }
 
 // 记录快手域名的请求（不带 query），POST 顺带记 body 长度，便于分辨「浏览」和「上报」
@@ -863,19 +970,6 @@ static void SLProbeInstallURLHook(void) {
             @try {
                 NSString *host = req.URL.host.lowercaseString;
                 NSString *path = req.URL.path ?: @"/";
-                // v0.1.30：访客记不起来，是因为主页访问走的是埋点批次（data/t、data/opt）。
-                // 这两个端点整包清空：服务端收不到 envelope，也就没有"谁看过我"。
-                // 代价是同一批里的播放时长/推荐反馈也一起没了，所以只在隐身开关打开时做。
-                if (SLVisitStealthOn() && [host containsString:@"gdfp.gifshow.com"] &&
-                    ([path isEqualToString:@"/kuaishou/data/t"] || [path isEqualToString:@"/kuaishou/data/opt"])) {
-                    NSMutableURLRequest *mreq = [req mutableCopy];
-                    mreq.HTTPBody = [NSData data];
-                    [mreq setValue:@"0" forHTTPHeaderField:@"Content-Length"];
-                    [mreq setValue:nil forHTTPHeaderField:@"Content-Encoding"];
-                    SLLog(@"VISIT 隐身：清空埋点批次 %@ (原 body=%lu)", path,
-                          (unsigned long)([req.HTTPBody isKindOfClass:[NSData class]] ? [req.HTTPBody length] : 0));
-                    return ((id (*)(id, SEL, id, id))orig)(s, s1, mreq, handler);
-                }
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
@@ -897,11 +991,6 @@ static void SLProbeInstallURLHook(void) {
             @try {
                 NSString *host = req.URL.host.lowercaseString;
                 NSString *upath = req.URL.path ?: @"/";
-                if (SLVisitStealthOn() && [host containsString:@"gdfp.gifshow.com"] &&
-                    ([upath isEqualToString:@"/kuaishou/data/t"] || [upath isEqualToString:@"/kuaishou/data/opt"])) {
-                    SLLog(@"VISIT 隐身：清空埋点上传 %@ (原 body=%lu)", upath, (unsigned long)data.length);
-                    return ((id (*)(id, SEL, id, id, id))orig)(s, s2, req, [NSData data], handler);
-                }
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
@@ -936,7 +1025,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.30 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.31 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
