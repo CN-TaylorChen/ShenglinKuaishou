@@ -35,7 +35,6 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/AWECATTSController.m \
 	Tweak/AWECATTSVoiceListController.m \
 	Tweak/AWECAAPISettingsController.m \
-	Tweak/SLFishModelController.m \
 	Tweak/AWECAAudioReplacer.m \
 	Tweak/AWECARecordEnhance.m \
 	Tweak/AWECACommentHeaderButton.m \
