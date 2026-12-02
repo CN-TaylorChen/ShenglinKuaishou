@@ -788,6 +788,7 @@ static void SLProbeInstallProfileHook(void) {
 // 凡是类名带 Visit/Visitor 或属于 KSSocialLog 家族，把里面签名为 void、名字含 visit 的方法
 // 统一套一个闸门：开关打开时直接不执行原实现。另外把 KSUProfilePackage 的 visitedUid 打 0。
 
+static BOOL SLVisitStealthOn(void);
 static NSInteger gSLVisitStackBudget = 3;
 
 static void SLVisitLogStack(NSString *tag) {
@@ -889,7 +890,7 @@ static void SLVisitStealthInstall(void) {
             if (knsBudget > 0) {
                 knsBudget--;
                 NSUInteger n = [arr respondsToSelector:@selector(count)] ? [arr count] : 0;
-                SLLog(@"VISIT 批量包 条数=%lu 隐身=%@", (unsigned long)n, SLVisitStealthOn() ? @"开" : @"关");
+                SLLog(@"VISIT 批量包 条数=%lu 隐身=%@", (unsigned long)n, (NSString *)(SLVisitStealthOn() ? @"开" : @"关"));
             }
             return ((id (*)(id, SEL, id))orig3)(self_, bsel, arr);
         }));
@@ -969,7 +970,6 @@ static void SLProbeInstallURLHook(void) {
         method_setImplementation(m1, imp_implementationWithBlock(^id(id s, NSURLRequest *req, id handler) {
             @try {
                 NSString *host = req.URL.host.lowercaseString;
-                NSString *path = req.URL.path ?: @"/";
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
@@ -990,7 +990,6 @@ static void SLProbeInstallURLHook(void) {
         method_setImplementation(m2, imp_implementationWithBlock(^id(id s, NSURLRequest *req, NSData *data, id handler) {
             @try {
                 NSString *host = req.URL.host.lowercaseString;
-                NSString *upath = req.URL.path ?: @"/";
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
