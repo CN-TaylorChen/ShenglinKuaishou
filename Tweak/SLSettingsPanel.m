@@ -69,6 +69,7 @@ static UIImage *SLThinSliderThumb(void) {
 @end
 
 #define kSLEnabledKey @"SLEnhanceEnabled"
+#define kSLVisitStealthKey @"SLVisitStealth"   // v0.1.29：访客隐身
 // 与 control 的 Version 保持一致（0.5.0）。原来写死 1.0.0，设置页标题栏一直显示旧号。
 #ifndef SL_VERSION_STR
 #define SL_VERSION_STR @"?"        // 兜底：Makefile 会从 control 传真实版本进来
@@ -279,7 +280,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     (void)tv;
     // 音色与合成：评论开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 语音包
     if (section == 0) return 9;    // v0.1.20：私聊录音转语音整个删掉，开关也撤掉
-    if (section == 1) return 1;   // 主页外观：主页伪装
+    if (section == 1) return 2;   // 主页外观：主页伪装 + 访客隐身
     if (section == 2) return 5;   // 其它：悬浮球图标 + API 凭证 + 导出备份 + 从文件还原 + 运行日志
     return 0;
 }
@@ -417,6 +418,15 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     }
 
     if (ip.section == 1) {                     // 主页外观
+        if (ip.row == 1) {
+            cell.textLabel.text = @"访客隐身";
+            UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
+            sw.on = [[NSUserDefaults standardUserDefaults] boolForKey:kSLVisitStealthKey];
+            [sw addTarget:self action:@selector(sl_stealthChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            return cell;
+        }
         cell.textLabel.text = @"主页伪装";
         NSInteger filled = SLProfileFilledCount();
         if (!SLProfileEnabled()) {
@@ -505,6 +515,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     }
 
     if (ip.section == 1) {                                  // 主页外观
+        if (ip.row != 0) return;                            // 1 是开关，不走跳转
         [self.navigationController pushViewController:[[SLProfileEditorController alloc] init] animated:YES];
         return;
     }
@@ -699,6 +710,14 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         [weakSelf.tableView reloadData];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sl_stealthChanged:(UISwitch *)sw {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:sw.on forKey:kSLVisitStealthKey];
+    [d synchronize];
+    SLLog(@"SETTINGS 访客隐身 -> %@", sw.on ? @"开（进别人主页不记录）" : @"关");
+    [AWECAUtils showToast:sw.on ? @"访客隐身已开：你看别人不留痕" : @"访客隐身已关" duration:1.5];
 }
 
 - (void)sl_powerChanged:(UISwitch *)sw {

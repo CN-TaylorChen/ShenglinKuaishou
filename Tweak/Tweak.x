@@ -775,6 +775,76 @@ static void SLProbeInstallProfileHook(void) {
     SLLog(@"VISIT 已挂 UIViewController.viewDidAppear:（进主页时触发 dump）");
 }
 
+// v0.1.29：从 v0.1.28 的 dump 里锁定了两个可疑入口：
+//   - KSUserProfileViewController -logValidVisitIfNeed / -logUpdatesCellItemValidVisit
+//   - KSKNSVisitDetailPackage(initWithClientTimestamp:url:) / KSKNSBatchVisitDetailPackage
+// 前者是主页 VC 自己的「有效访问」记录，后者是 (url, 时间戳) 的访问明细包（服务端靠它算访客）。
+// 这一版先做两件事：把调用点全部记下来；开关打开时把 log* 那两个直接掐掉，看 KNS 包还发不发。
+
+static BOOL SLVisitStealthOn(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"SLVisitStealth"];
+}
+
+static void SLVisitStealthInstall(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+
+    Class vc = NSClassFromString(@"KSUserProfileViewController");
+    NSArray<NSString *> *logSels = @[@"logValidVisitIfNeed", @"logUpdatesCellItemValidVisit"];
+    for (NSString *selName in logSels) {
+        SEL sel = NSSelectorFromString(selName);
+        Method m = vc ? class_getInstanceMethod(vc, sel) : NULL;
+        if (!m) { SLLog(@"VISIT 隐身：没找到 -%@", selName); continue; }
+        IMP orig = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id self_) {
+            BOOL stealth = SLVisitStealthOn();
+            SLLog(@"VISIT 调用 -%@（隐身=%@）", selName, stealth ? @"开" : @"关");
+            if (stealth) return;                       // 隐身：不执行原实现
+            ((void (*)(id, SEL))orig)(self_, sel);
+        }));
+        SLLog(@"VISIT 隐身：已挂 -%@", selName);
+    }
+
+    // 只看不改：visit 明细包被创建时把 url 与时间戳记下来
+    static NSInteger knsBudget = 80;
+    Class pkg = NSClassFromString(@"KSKNSVisitDetailPackage");
+    SEL initSel = NSSelectorFromString(@"initWithClientTimestamp:url:");
+    Method m2 = pkg ? class_getInstanceMethod(pkg, initSel) : NULL;
+    if (m2) {
+        IMP orig2 = method_getImplementation(m2);
+        method_setImplementation(m2, imp_implementationWithBlock(^id(id self_, long long ts, id url) {
+            if (knsBudget > 0) {
+                knsBudget--;
+                SLLog(@"VISIT 明细包 ts=%lld url=%@", ts,
+                      [url isKindOfClass:[NSString class]] ? url : NSStringFromClass([url class]));
+            }
+            return ((id (*)(id, SEL, long long, id))orig2)(self_, initSel, ts, url);
+        }));
+        SLLog(@"VISIT 隐身：已挂 KSKNSVisitDetailPackage.init");
+    } else {
+        SLLog(@"VISIT 隐身：没找到 KSKNSVisitDetailPackage.initWithClientTimestamp:url:");
+    }
+
+    Class batch = NSClassFromString(@"KSKNSBatchVisitDetailPackage");
+    SEL bsel = NSSelectorFromString(@"initWithVisitDetailPackage:");
+    Method m3 = batch ? class_getInstanceMethod(batch, bsel) : NULL;
+    if (m3) {
+        IMP orig3 = method_getImplementation(m3);
+        method_setImplementation(m3, imp_implementationWithBlock(^id(id self_, id arr) {
+            if (knsBudget > 0) {
+                knsBudget--;
+                NSUInteger n = [arr respondsToSelector:@selector(count)] ? [arr count] : 0;
+                SLLog(@"VISIT 批量包 条数=%lu 隐身=%@", (unsigned long)n, SLVisitStealthOn() ? @"开" : @"关");
+            }
+            return ((id (*)(id, SEL, id))orig3)(self_, bsel, arr);
+        }));
+        SLLog(@"VISIT 隐身：已挂 KSKNSBatchVisitDetailPackage.init");
+    } else {
+        SLLog(@"VISIT 隐身：没找到 KSKNSBatchVisitDetailPackage.initWithVisitDetailPackage:");
+    }
+}
+
 // 记录快手域名的请求（不带 query），POST 顺带记 body 长度，便于分辨「浏览」和「上报」
 static void SLProbeInstallURLHook(void) {
     static BOOL installed = NO;
@@ -844,7 +914,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.28 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.29 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
@@ -871,6 +941,7 @@ static void SLInstallAllSwizzles(void) {
         // v0.1.25：访客上报探针（只记录）
         @try { SLProbeInstallURLHook(); } @catch (NSException *e) { SLLog(@"VISIT 钩子失败: %@", e); }
         @try { SLProbeInstallProfileHook(); } @catch (NSException *e) { SLLog(@"VISIT 主页钩子失败: %@", e); }
+        @try { SLVisitStealthInstall(); } @catch (NSException *e) { SLLog(@"VISIT 隐身钩子失败: %@", e); }
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
