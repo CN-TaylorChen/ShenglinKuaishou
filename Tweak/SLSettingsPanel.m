@@ -27,6 +27,7 @@
 #import "AWECADownloadManager.h"
 #import "SLWatchOnce.h"
 #import "SLProfile.h"
+#import "SLBackupActions.h"
 
 // v0.4.71：语速/音量改用右侧「数值 + 细轨滑块」，行高仍 44pt、跟开关同一列。
 // v0.4.72：系统 thumb 是 30pt 白圆，配 3pt 细轨太重、看着像浮在线上；
@@ -279,7 +280,7 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     // 音色与合成：评论开关 + 引擎 + 音色 + 情绪 + 语速 + 音量 + 音调 + 语音包
     if (section == 0) return 9;    // v0.1.20：私聊录音转语音整个删掉，开关也撤掉
     if (section == 1) return 1;   // 主页外观：主页伪装
-    if (section == 2) return 3;   // 其它：悬浮球图标 + API 凭证 + 运行日志
+    if (section == 2) return 5;   // 其它：悬浮球图标 + API 凭证 + 导出备份 + 从文件还原 + 运行日志
     return 0;
 }
 
@@ -438,13 +439,22 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         }
         if (ip.row == 1) {
             cell.textLabel.text = @"API 凭证";
-            cell.detailTextLabel.text = mgr.fishEngine
-                ? (mgr.fishAPIKey.length ? @"Fish Audio 已配置" : @"未配置 Fish Audio")
-                : (mgr.appID.length ? @"火山已配置" : @"未配置火山");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
         if (ip.row == 2) {
+            cell.textLabel.text = @"导出备份";
+            cell.detailTextLabel.text = @"全部设置";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (ip.row == 3) {
+            cell.textLabel.text = @"从文件还原";
+            cell.detailTextLabel.text = @"选 .json";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (ip.row == 4) {
             cell.textLabel.text = @"运行日志";
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
@@ -507,6 +517,21 @@ static UIView *SLMakeHeader(NSString *text, CGFloat x, CGFloat width) {
         if (ip.row == 1) {                                  // API 凭证
             AWECAAPISettingsController *vc = [[AWECAAPISettingsController alloc] init];
             [self.navigationController pushViewController:vc animated:YES];
+            return;
+        }
+        if (ip.row == 2) {                                  // 导出备份
+            [SLBackupActions exportFrom:self];
+            return;
+        }
+        if (ip.row == 3) {                                  // 从文件还原
+            __weak typeof(self) weakSelf = self;
+            [SLBackupActions restoreFrom:self completion:^(BOOL ok) {
+                if (!ok) return;
+                __strong typeof(weakSelf) s2 = weakSelf;
+                [s2.tableView reloadData];
+                // 音色/引擎可能变了，浮窗里的状态一起刷
+                [[AWECATTSManager shared] loadConfig];
+            }];
             return;
         }
         SLLogViewController *vc = [[SLLogViewController alloc] init];   // 运行日志
