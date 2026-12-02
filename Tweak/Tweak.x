@@ -605,6 +605,75 @@ static void setupIMRecordHook(void) {
     }
 }
 
+
+#pragma mark - v0.1.24 访客上报探针（只记录，不拦截）
+
+// 目的：先确认快手「我访问了谁」从哪个入口上报。这版只打日志，不改任何请求。
+static void SLProbeVisitScan(void) {
+    @autoreleasepool {
+        int count = objc_getClassList(NULL, 0);
+        if (count <= 0) return;
+        Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)count);
+        if (!classes) return;
+        count = objc_getClassList(classes, count);
+        NSMutableArray<NSString *> *hits = [NSMutableArray array];
+        for (int i = 0; i < count; i++) {
+            NSString *name = NSStringFromClass(classes[i]);
+            if (!name.length) continue;
+            NSString *lower = name.lowercaseString;
+            if ([lower containsString:@"visit"] || [lower containsString:@"visitor"]) {
+                [hits addObject:name];
+            }
+        }
+        free(classes);
+        SLLog(@"VISIT 扫描：类名带 Visit/Visitor 的共 %lu 个", (unsigned long)hits.count);
+        NSArray *sorted = [hits sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *n in sorted) SLLog(@"VISIT 类 %@", n);
+    }
+}
+
+static BOOL SLProbeURLInteresting(NSString *url) {
+    if (!url.length) return NO;
+    NSString *lower = url.lowercaseString;
+    return [lower containsString:@"visit"] || [lower containsString:@"visitor"];
+}
+
+static void SLProbeInstallURLHook(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+
+    Class cls = [NSURLSession class];
+    SEL s1 = @selector(dataTaskWithRequest:completionHandler:);
+    Method m1 = class_getInstanceMethod(cls, s1);
+    if (m1) {
+        IMP orig = method_getImplementation(m1);
+        method_setImplementation(m1, imp_implementationWithBlock(^id(id s, NSURLRequest *req, id handler) {
+            @try {
+                if (SLProbeURLInteresting(req.URL.absoluteString)) {
+                    SLLog(@"VISIT 请求 %@", req.URL.absoluteString);
+                }
+            } @catch (NSException *e) {}
+            return ((id (*)(id, SEL, id, id))orig)(s, s1, req, handler);
+        }));
+        SLLog(@"VISIT 已挂 dataTaskWithRequest:completionHandler:");
+    }
+    SEL s2 = @selector(dataTaskWithURL:completionHandler:);
+    Method m2 = class_getInstanceMethod(cls, s2);
+    if (m2) {
+        IMP orig2 = method_getImplementation(m2);
+        method_setImplementation(m2, imp_implementationWithBlock(^id(id s, NSURL *url, id handler) {
+            @try {
+                if (SLProbeURLInteresting(url.absoluteString)) {
+                    SLLog(@"VISIT 请求 %@", url.absoluteString);
+                }
+            } @catch (NSException *e) {}
+            return ((id (*)(id, SEL, id, id))orig2)(s, s2, url, handler);
+        }));
+        SLLog(@"VISIT 已挂 dataTaskWithURL:completionHandler:");
+    }
+}
+
 #pragma mark - 装配入口
 
 // 可重复装配所有运行时 swizzle：每个装配点按 class|selector 去重，
@@ -626,7 +695,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.23 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.24 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
@@ -650,6 +719,9 @@ static void SLInstallAllSwizzles(void) {
         @try { SLInstallAllSwizzles(); } @catch (NSException *e) {
             SLLog(@"钩子装配失败: %@", e);
         }
+        // v0.1.24：访客上报探针（只记录）
+        @try { SLProbeVisitScan(); } @catch (NSException *e) { SLLog(@"VISIT 扫描失败: %@", e); }
+        @try { SLProbeInstallURLHook(); } @catch (NSException *e) { SLLog(@"VISIT 钩子失败: %@", e); }
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),

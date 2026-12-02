@@ -11,6 +11,7 @@
 #import "SLAlignBox.h"
 #import "SLGlass.h"
 #import "SLLog.h"
+#import "SLFishModelController.h"
 #import "SLAPIBackup.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -344,12 +345,12 @@ static NSString *AWECATrimStr(NSString *s) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:modelId];
         if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:modelId];
         cell.textLabel.text = @"模型";
-        cell.textLabel.font = [UIFont systemFontOfSize:14];
+        cell.textLabel.font = [UIFont systemFontOfSize:15];
         cell.textLabel.textColor = [UIColor labelColor];
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:13];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         cell.detailTextLabel.text = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryType = UITableViewCellAccessoryNone;   // 设置页的行都没有箭头，保持一致
         return cell;
     }
 
@@ -436,26 +437,16 @@ static NSString *AWECATrimStr(NSString *s) {
 #pragma mark - Fish 模型（v0.1.23）
 
 - (void)aweca_pickFishModel {
-    NSArray *opts = @[@"s2.1-pro-free", @"s2.1-pro", @"s2-pro", @"s1"];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择模型"
-                                                                   message:@"免费档只能用 s2.1-pro-free"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSString *m in opts) {
-        NSString *title = m;
-        if ([m isEqualToString:@"s2.1-pro-free"]) title = @"s2.1-pro-free（免费档）";
-        else if ([m isEqualToString:@"s1"]) title = @"s1（旧版，情绪标签用圆括号）";
-        BOOL cur = [_mgr.fishModel isEqualToString:m] || (!_mgr.fishModel.length && [m isEqualToString:@"s2.1-pro-free"]);
-        [sheet addAction:[UIAlertAction actionWithTitle:(cur ? [title stringByAppendingString:@"  ✓"] : title)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *a) { [self aweca_setFishModel:m]; }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    // iPad / 分页样式兜底，避免 actionSheet 无锚点
-    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:1]];
-    sheet.popoverPresentationController.sourceView = cell ?: self.view;
-    sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectMake(self.view.bounds.size.width / 2,
-                                                                                    self.view.bounds.size.height / 2, 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
+    SLFishModelController *vc = [[SLFishModelController alloc] init];
+    vc.currentModel = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
+    __weak typeof(self) weakSelf = self;
+    vc.onModelSelected = ^(NSString *model) {
+        __strong typeof(weakSelf) self2 = weakSelf;
+        [self2 aweca_setFishModel:model];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 // [开心] -> (开心)：只换最外层那一对括号，中间内容不动
