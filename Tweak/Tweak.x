@@ -870,6 +870,8 @@ static void SLProbeInstallURLHook(void) {
                     ([path isEqualToString:@"/kuaishou/data/t"] || [path isEqualToString:@"/kuaishou/data/opt"])) {
                     NSMutableURLRequest *mreq = [req mutableCopy];
                     mreq.HTTPBody = [NSData data];
+                    [mreq setValue:@"0" forHTTPHeaderField:@"Content-Length"];
+                    [mreq setValue:nil forHTTPHeaderField:@"Content-Encoding"];
                     SLLog(@"VISIT 隐身：清空埋点批次 %@ (原 body=%lu)", path,
                           (unsigned long)([req.HTTPBody isKindOfClass:[NSData class]] ? [req.HTTPBody length] : 0));
                     return ((id (*)(id, SEL, id, id))orig)(s, s1, mreq, handler);
