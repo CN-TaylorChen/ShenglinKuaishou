@@ -606,11 +606,21 @@ static void setupIMRecordHook(void) {
 }
 
 
-#pragma mark - v0.1.25 访客上报探针（只记录，不拦截）
+#pragma mark - v0.1.26 访客上报探针（只记录，不拦截）
 
-// 上一版按 URL 关键字猜，结果一条都没抓到：快手上报走的是 KNS（protobuf 数据包），
-// 不是带 visit 字样的 HTTP。这一版改成「看类 + dump 方法 + 记录快手域名请求」，
-// 只写日志，不改任何行为。
+// 上一版失败的原因有两个，这次都堵上：
+// 1) 启动时 dump 出来的几百行方法名把 512KB 的日志窗口挤掉了（日志会自动截断），
+//    等用户回传时只剩末尾几十行，dump 早被转没了；
+// 2) 快手是懒加载，真正相关类要等「主页」打开才可用，启动扫的时候可能还是空的。
+// 这一版：扫描/ dump 延迟到「进入别人主页」那一刻触发，且每行内容截断，
+// dump 只做一次，保证留在回传日志的末尾。
+
+static BOOL gSLProbeDumped = NO;
+
+static NSString *SLProbeClip(NSString *s, NSUInteger max) {
+    if (s.length <= max) return s;
+    return [[s substringToIndex:max] stringByAppendingString:@"...(截断)"];
+}
 
 static void SLProbeDumpMethods(NSString *clsName) {
     Class cls = NSClassFromString(clsName);
@@ -620,21 +630,24 @@ static void SLProbeDumpMethods(NSString *clsName) {
     unsigned int n = 0;
     Method *ms = class_copyMethodList(cls, &n);
     for (unsigned int i = 0; i < n; i++) {
-        [inst addObject:NSStringFromSelector(method_getName(ms[i]))];
+        NSString *sel = NSStringFromSelector(method_getName(ms[i]));
+        if (sel.length) [inst addObject:sel];
     }
     free(ms);
     Class meta = object_getClass(cls);
     ms = class_copyMethodList(meta, &n);
     for (unsigned int i = 0; i < n; i++) {
-        [clsm addObject:NSStringFromSelector(method_getName(ms[i]))];
+        NSString *sel = NSStringFromSelector(method_getName(ms[i]));
+        if (sel.length) [clsm addObject:sel];
     }
     free(ms);
-    SLLog(@"VISIT 类 %@ 实例方法 %lu 个：%@", clsName, (unsigned long)inst.count,
-          [inst componentsJoinedByString:@", "]);
-    SLLog(@"VISIT 类 %@ 类方法 %lu 个：%@", clsName, (unsigned long)clsm.count,
-          [clsm componentsJoinedByString:@", "]);
+    SLLog(@"VISIT 类 %@ 实例 %lu：%@", clsName, (unsigned long)inst.count,
+          SLProbeClip([inst componentsJoinedByString:@", "], 3000));
+    SLLog(@"VISIT 类 %@ 类 %lu：%@", clsName, (unsigned long)clsm.count,
+          SLProbeClip([clsm componentsJoinedByString:@", "], 2000));
 }
 
+// 扫快手自己的 visit/visitor 类；dump 全部命中类（最多 40 个），不再只挑 8 个猜
 static void SLProbeVisitScan(void) {
     @autoreleasepool {
         int count = objc_getClassList(NULL, 0);
@@ -646,8 +659,8 @@ static void SLProbeVisitScan(void) {
         for (int i = 0; i < count; i++) {
             NSString *name = NSStringFromClass(classes[i]);
             if (!name.length) continue;
-            // 只留快手自己的类，系统那些 CLVisit / CoreRoutine 全滤掉
-            if (![name hasPrefix:@"KS"] && ![name hasPrefix:@"AWE"] && ![name hasPrefix:@"KNS"]) continue;
+            if (![name hasPrefix:@"KS"] && ![name hasPrefix:@"AWE"] && ![name hasPrefix:@"KNS"] &&
+                ![name hasPrefix:@"_TtC"]) continue;
             NSString *lower = name.lowercaseString;
             if ([lower containsString:@"visit"] || [lower containsString:@"visitor"]) {
                 [hits addObject:name];
@@ -655,24 +668,57 @@ static void SLProbeVisitScan(void) {
         }
         free(classes);
         NSArray *sorted = [hits sortedArrayUsingSelector:@selector(compare:)];
-        SLLog(@"VISIT 扫描：快手侧带 Visit/Visitor 的类共 %lu 个", (unsigned long)sorted.count);
+        SLLog(@"VISIT 扫描：带 Visit/Visitor 的类共 %lu 个", (unsigned long)sorted.count);
         for (NSString *n in sorted) SLLog(@"VISIT 类 %@", n);
-
-        // 最可疑的几个：访客数据包 / 访客信息 / 访客管理
-        NSArray *focus = @[@"KSKNSVisitDetailPackage", @"KSKNSBatchVisitDetailPackage",
-                           @"KSKNSVisitDetailPackageCompanion", @"KSProfileVisitorInfo",
-                           @"KSGUVisitorManager", @"KSFriendTabVisitorRequest",
-                           @"KSProfileClosedVisitorConfig", @"KSIMVisitedRecordHelper"];
-        for (NSString *c in focus) SLProbeDumpMethods(c);
+        NSInteger cap = 40;
+        for (NSString *n in sorted) {
+            if (cap-- <= 0) break;
+            if ([n hasPrefix:@"_TtC"]) continue;   // Swift 类名带模块前缀，NSClassFromString 也能取到，但量太大
+            SLProbeDumpMethods(n);
+        }
     }
 }
 
-// 记录快手域名请求的 path（不带 query，避免日志爆炸/泄隐私）
+// 一进主页就 dump：此时类一定已经加载好，dump 也会落在回传日志末尾
+static void SLProbeInstallProfileHook(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    Class vc = [UIViewController class];
+    SEL sel = @selector(viewDidAppear:);
+    Method m = class_getInstanceMethod(vc, sel);
+    if (!m) { SLLog(@"VISIT 主页钩子：UIViewController 上没找到 viewDidAppear:"); return; }
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(id self_, BOOL animated) {
+        @try {
+            NSString *n = NSStringFromClass([self_ class]);
+            NSString *l = n.lowercaseString;
+            // Swift 类的名字是 _TtC<模块>... 前缀，不能只认 KS/AWE；系统 UI 类用前缀排掉
+            BOOL systemish = [n hasPrefix:@"UI"] || [n hasPrefix:@"_UI"] || [n hasPrefix:@"WK"] || [n hasPrefix:@"SF"];
+            if (!systemish && ([l containsString:@"profile"] || [l containsString:@"userpage"] ||
+                               [l containsString:@"homepage"] || [l containsString:@"visitor"] ||
+                               [l containsString:@"personal"])) {
+                SLLog(@"VISIT 界面出现 %@", n);
+                if (!gSLProbeDumped) {
+                    gSLProbeDumped = YES;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        @try { SLProbeVisitScan(); } @catch (NSException *e) { SLLog(@"VISIT 扫描失败: %@", e); }
+                    });
+                }
+            }
+        } @catch (NSException *e) {}
+        ((void (*)(id, SEL, BOOL))orig)(self_, sel, animated);
+    }));
+    SLLog(@"VISIT 已挂 UIViewController.viewDidAppear:（进主页时触发 dump）");
+}
+
+// 记录快手域名的请求（不带 query），POST 顺带记 body 长度，便于分辨「浏览」和「上报」
 static void SLProbeInstallURLHook(void) {
     static BOOL installed = NO;
     if (installed) return;
     installed = YES;
-    static NSInteger budget = 120;
+    static NSInteger budget = 200;
 
     Class cls = [NSURLSession class];
     SEL s1 = @selector(dataTaskWithRequest:completionHandler:);
@@ -685,12 +731,33 @@ static void SLProbeInstallURLHook(void) {
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
-                    SLLog(@"VISIT 请求 %@%@", host, req.URL.path ?: @"/");
+                    id body = req.HTTPBody;
+                    SLLog(@"VISIT 请求 %@ %@%@ body=%lu", req.HTTPMethod ?: @"?",
+                          host, req.URL.path ?: @"/", (unsigned long)([body isKindOfClass:[NSData class]] ? [body length] : 0));
                 }
             } @catch (NSException *e) {}
             return ((id (*)(id, SEL, id, id))orig)(s, s1, req, handler);
         }));
         SLLog(@"VISIT 已挂 dataTaskWithRequest:completionHandler:");
+    }
+
+    SEL s2 = @selector(uploadTaskWithRequest:fromData:completionHandler:);
+    Method m2 = class_getInstanceMethod(cls, s2);
+    if (m2) {
+        IMP orig = method_getImplementation(m2);
+        method_setImplementation(m2, imp_implementationWithBlock(^id(id s, NSURLRequest *req, NSData *data, id handler) {
+            @try {
+                NSString *host = req.URL.host.lowercaseString;
+                if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
+                                   [host containsString:@"kwai"])) {
+                    budget--;
+                    SLLog(@"VISIT 上传 %@ %@%@ body=%lu", req.HTTPMethod ?: @"?",
+                          host, req.URL.path ?: @"/", (unsigned long)data.length);
+                }
+            } @catch (NSException *e) {}
+            return ((id (*)(id, SEL, id, id, id))orig)(s, s2, req, data, handler);
+        }));
+        SLLog(@"VISIT 已挂 uploadTaskWithRequest:fromData:completionHandler:");
     }
 }
 
@@ -715,7 +782,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.25 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.26 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
@@ -740,8 +807,8 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"钩子装配失败: %@", e);
         }
         // v0.1.25：访客上报探针（只记录）
-        @try { SLProbeVisitScan(); } @catch (NSException *e) { SLLog(@"VISIT 扫描失败: %@", e); }
         @try { SLProbeInstallURLHook(); } @catch (NSException *e) { SLLog(@"VISIT 钩子失败: %@", e); }
+        @try { SLProbeInstallProfileHook(); } @catch (NSException *e) { SLLog(@"VISIT 主页钩子失败: %@", e); }
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
             object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),

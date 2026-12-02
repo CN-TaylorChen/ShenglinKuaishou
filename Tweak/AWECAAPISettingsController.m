@@ -180,6 +180,8 @@ static UIView *AWECAMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     BOOL _advancedExpanded;   // v0.4.5：TOS 与识别资源 ID 合并成一组，共用这个折叠开关
     CGFloat _awecaLeading;    // v0.4.9.6：统一左基线（单元格文字左边缘）
     BOOL _fishModelExpanded;  // v0.1.25：模型选项是否原地展开
+    BOOL _fishModelAnimating; // v0.1.26：展开动画期间给新行加位移
+    BOOL _fishModelBusy;      // v0.1.26：动画期间忽略连点
 }
 
 // v0.4.6：跟主面板一致，改用 insetGrouped 圆角卡片样式
@@ -356,7 +358,7 @@ static NSString *AWECATrimStr(NSString *s) {
 - (NSString *)aweca_footerForSection:(NSInteger)section {
     if (section == 0) return @"控制台 → API Key 管理获取，仅存本机";
     if (section == 1) return @"Key 在 Fish Audio 官网 → 左侧「开发者」 → 创建 API 密钥\n模型决定音质与价格，免费档只能用 s2.1-pro-free；s1 的情绪标签是圆括号";
-    if (section == 3) return @"备份含密钥与当前音色，不含音色库与情绪勾选\n还原只覆盖同名字段，其他设置保持不变";
+    if (section == 3) return @"备份含全部设置：凭证、音色、模型、情绪、语速音量音调、口令、语音装填、悬浮球、主页伪装\n不含音色库与语音包文件；还原按同名键覆盖，文件里没有的项保持本机值";
     // v0.4.9.1：原句用「；」串了三件事，一行读不下来；按分号拆行，句末不再加句号
     return @"对象存储（TOS）用于「语音转音色」功能的音频存储\n音频上传至存储桶后，再执行音色替换处理\n识别资源 ID 留空即标准版，一般不需要修改";
 }
@@ -381,8 +383,18 @@ static NSString *AWECATrimStr(NSString *s) {
 // v0.4.50：单元格底色统一在 willDisplay 里刷，不用逐分支去改 ——
 // 本页 cell 有 field / backup / fold 三种来源，逐个设色迟早漏一个。
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
-    (void)tableView; (void)indexPath;
+    (void)tableView;
     cell.backgroundColor = SLGlassCellColor();
+    // v0.1.26：模型卡插入时从上方 10pt 落位，跟箭头旋转同步，不再是「啪」一下整段换页
+    if (_fishModelAnimating && indexPath.section == 1 && indexPath.row >= 2 &&
+        [cell isKindOfClass:[SLFishModelOptionCell class]]) {
+        UIView *card = ((SLFishModelOptionCell *)cell).card;
+        card.transform = CGAffineTransformMakeTranslation(0, -10);
+        [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            card.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -398,7 +410,7 @@ static NSString *AWECATrimStr(NSString *s) {
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         if (indexPath.row == 0) {
             cell.textLabel.text = @"导出备份";
-            cell.detailTextLabel.text = @"存到文件";
+            cell.detailTextLabel.text = @"全部设置";
         } else {
             cell.textLabel.text = @"从文件还原";
             cell.detailTextLabel.text = @"选 .json";
@@ -507,27 +519,98 @@ static NSString *AWECATrimStr(NSString *s) {
     }
     if (indexPath.section == 1) {
         if (indexPath.row == 1) {
-            _fishModelExpanded = !_fishModelExpanded;
-            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
-                          withRowAnimation:UITableViewRowAnimationFade];
+            [self aweca_setFishModelExpanded:!_fishModelExpanded];
             return;
         }
         if (indexPath.row >= 2) {
             NSArray *rows = [self aweca_fishModelRows];
             NSString *model = rows[indexPath.row - 2][0];
-            _fishModelExpanded = NO;
-            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
-                          withRowAnimation:UITableViewRowAnimationFade];
+            [self aweca_setFishModelExpanded:NO];
             [self aweca_setFishModel:model];
             return;
         }
         return;   // 第 0 行是输入框，不处理
     }
     if (indexPath.section == 2 && indexPath.row == 0) {
-        _advancedExpanded = !_advancedExpanded;
-        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
-                      withRowAnimation:UITableViewRowAnimationAutomatic];
+        [self aweca_setAdvancedExpanded:!_advancedExpanded];
     }
+}
+
+#pragma mark - 原地展开动画（v0.1.26）
+
+// 箭头从「右」转到「下」，转完再换图，避免两张图硬切
+- (void)aweca_rotateChevronInCell:(UITableViewCell *)cell expanded:(BOOL)expanded {
+    UIView *acc = cell.accessoryView;
+    if (!acc) { cell.accessoryView = [self aweca_chevronExpanded:expanded]; return; }
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+        acc.transform = expanded ? CGAffineTransformMakeRotation(M_PI_2) : CGAffineTransformIdentity;
+    } completion:^(BOOL finished) {
+        cell.accessoryView = [self aweca_chevronExpanded:expanded];
+    }];
+}
+
+- (void)aweca_setFishModelExpanded:(BOOL)expand {
+    if (_fishModelExpanded == expand || _fishModelBusy) return;
+    _fishModelBusy = YES;
+
+    UITableView *tv = self.tableView;
+    UITableViewCell *head = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:1]];
+    if (head) [self aweca_rotateChevronInCell:head expanded:expand];
+
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSInteger r = 2; r <= 5; r++) [paths addObject:[NSIndexPath indexPathForRow:r inSection:1]];
+
+    if (expand) {
+        // 行数先变，再插入：顺序反了 numberOfRows 和实际行数会对不上
+        _fishModelExpanded = YES;
+        _fishModelAnimating = YES;
+        [tv beginUpdates];
+        [tv insertRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationFade];
+        [tv endUpdates];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            self->_fishModelAnimating = NO;
+            self->_fishModelBusy = NO;
+        });
+    } else {
+        _fishModelAnimating = NO;
+        // 先让卡片轻轻缩一下，0.15s 后再删行；删行那一刻才切行数，避免表格数据源错位
+        for (NSIndexPath *ip in tv.indexPathsForVisibleRows) {
+            if (ip.section != 1 || ip.row < 2) continue;
+            UITableViewCell *c = [tv cellForRowAtIndexPath:ip];
+            if (![c isKindOfClass:[SLFishModelOptionCell class]]) continue;
+            UIView *card = ((SLFishModelOptionCell *)c).card;
+            [UIView animateWithDuration:0.14 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+                card.alpha = 0.0;
+            } completion:nil];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            self->_fishModelExpanded = NO;
+            [tv beginUpdates];
+            [tv deleteRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationFade];
+            [tv endUpdates];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ self->_fishModelBusy = NO; });
+        });
+    }
+}
+
+- (void)aweca_setAdvancedExpanded:(BOOL)expand {
+    if (_advancedExpanded == expand) return;
+    _advancedExpanded = expand;
+
+    UITableView *tv = self.tableView;
+    UITableViewCell *head = [tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:2]];
+    if (head) [self aweca_rotateChevronInCell:head expanded:expand];
+
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSInteger r = 1; r <= 5; r++) [paths addObject:[NSIndexPath indexPathForRow:r inSection:2]];
+    [tv beginUpdates];
+    if (expand) [tv insertRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationFade];
+    else [tv deleteRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationFade];
+    [tv endUpdates];
 }
 
 #pragma mark - Fish 模型（v0.1.23）
@@ -604,7 +687,11 @@ static NSString *SLAwecaConvertEmotionTag(NSString *s, BOOL toParen) {
     _mgr.fishModel = m ?: @"s2.1-pro-free";
     [_mgr saveConfig];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+    NSMutableArray *reloads = [NSMutableArray arrayWithObject:[NSIndexPath indexPathForRow:1 inSection:1]];
+    if (_fishModelExpanded) {
+        for (NSInteger r = 2; r <= 5; r++) [reloads addObject:[NSIndexPath indexPathForRow:r inSection:1]];
+    }
+    [self.tableView reloadRowsAtIndexPaths:reloads withRowAnimation:UITableViewRowAnimationNone];
     [AWECAUtils showToast:[NSString stringWithFormat:@"模型：%@", _mgr.fishModel] duration:1.6];
     SLLog(@"FISH 模型切换 -> %@", _mgr.fishModel);
 }
@@ -650,8 +737,8 @@ static NSString *SLAwecaConvertEmotionTag(NSString *s, BOOL toParen) {
         return;
     }
 
-    NSString *msg = [NSString stringWithFormat:@"%@\n同名字段会被覆盖，其他设置不动", [SLAPIBackup summaryOfSnapshot:snap]];
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"还原 API 设置"
+    NSString *msg = [NSString stringWithFormat:@"%@\n同名的设置项会被覆盖，文件里没有的项保持本机值", [SLAPIBackup summaryOfSnapshot:snap]];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"还原全部设置"
                                                                message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -660,7 +747,7 @@ static NSString *SLAwecaConvertEmotionTag(NSString *s, BOOL toParen) {
         NSString *applyErr = nil;
         BOOL ok = [SLAPIBackup applySnapshot:snap error:&applyErr];
         [weakSelf.tableView reloadData];
-        [AWECAUtils showToast:ok ? @"API 设置已还原"
+        [AWECAUtils showToast:ok ? @"设置已还原"
                                 : [NSString stringWithFormat:@"还原失败：%@", applyErr ?: @"未知原因"]
                              duration:2.0];
     }]];
