@@ -659,7 +659,9 @@ static NSArray<NSString *> *SLProbeFocusClasses(void) {
              @"KSKNSVisitDetailPackageCompanion", @"KSKNSBatchVisitDetailPackageCompanion",
              @"KSProfileVisitorInfo", @"KSIMVisitedRecordHelper",
              @"KSGUVisitorManager", @"KSFriendTabVisitorRequest",
-             @"KSProfileClosedVisitorConfig", @"KSAccountVisitorInterceptItem"];
+             @"KSProfileClosedVisitorConfig", @"KSAccountVisitorInterceptItem",
+             @"KSUVisitDetailPackage", @"KSUBatchVisitDetailPackage",
+             @"KSUProfilePackage", @"KSUProfileActionDetailPackage"];
 }
 
 static BOOL SLProbeSelectorLooksHot(NSString *sel) {
@@ -860,6 +862,18 @@ static void SLProbeInstallURLHook(void) {
         method_setImplementation(m1, imp_implementationWithBlock(^id(id s, NSURLRequest *req, id handler) {
             @try {
                 NSString *host = req.URL.host.lowercaseString;
+                NSString *path = req.URL.path ?: @"/";
+                // v0.1.30：访客记不起来，是因为主页访问走的是埋点批次（data/t、data/opt）。
+                // 这两个端点整包清空：服务端收不到 envelope，也就没有"谁看过我"。
+                // 代价是同一批里的播放时长/推荐反馈也一起没了，所以只在隐身开关打开时做。
+                if (SLVisitStealthOn() && [host containsString:@"gdfp.gifshow.com"] &&
+                    ([path isEqualToString:@"/kuaishou/data/t"] || [path isEqualToString:@"/kuaishou/data/opt"])) {
+                    NSMutableURLRequest *mreq = [req mutableCopy];
+                    mreq.HTTPBody = [NSData data];
+                    SLLog(@"VISIT 隐身：清空埋点批次 %@ (原 body=%lu)", path,
+                          (unsigned long)([req.HTTPBody isKindOfClass:[NSData class]] ? [req.HTTPBody length] : 0));
+                    return ((id (*)(id, SEL, id, id))orig)(s, s1, mreq, handler);
+                }
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
@@ -880,6 +894,12 @@ static void SLProbeInstallURLHook(void) {
         method_setImplementation(m2, imp_implementationWithBlock(^id(id s, NSURLRequest *req, NSData *data, id handler) {
             @try {
                 NSString *host = req.URL.host.lowercaseString;
+                NSString *upath = req.URL.path ?: @"/";
+                if (SLVisitStealthOn() && [host containsString:@"gdfp.gifshow.com"] &&
+                    ([upath isEqualToString:@"/kuaishou/data/t"] || [upath isEqualToString:@"/kuaishou/data/opt"])) {
+                    SLLog(@"VISIT 隐身：清空埋点上传 %@ (原 body=%lu)", upath, (unsigned long)data.length);
+                    return ((id (*)(id, SEL, id, id, id))orig)(s, s2, req, [NSData data], handler);
+                }
                 if (budget > 0 && ([host containsString:@"kuaishou"] || [host containsString:@"gifshow"] ||
                                    [host containsString:@"kwai"])) {
                     budget--;
@@ -914,7 +934,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.29 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.30 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
