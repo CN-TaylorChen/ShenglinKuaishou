@@ -10,6 +10,7 @@
 #import "AWECAUtils.h"
 #import "SLAlignBox.h"
 #import "SLGlass.h"
+#import "SLLog.h"
 #import "SLAPIBackup.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
