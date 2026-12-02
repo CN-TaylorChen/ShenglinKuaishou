@@ -871,17 +871,66 @@ static void SLVisitStealthInstall(void) {
         SEL usel = NSSelectorFromString(@"setVisitedUid:");
         Method um = upp ? class_getInstanceMethod(upp, usel) : NULL;
         if (um) {
+            // v0.1.33：上一版把参数当 long long 读，日志里打印出一串 5.4e9 的指针垃圾，
+            // 说明这个 setter 的真实参数不是整数类型（大概率是 double/float 的 proto 字段）。
+            // 参数类型从 method signature 里取，按类型分别挂，才能真正把 0 写进去。
+            char argType = 'Q';
+            NSMethodSignature *sig = upp ? [upp instanceMethodSignatureForSelector:usel] : nil;
+            if (sig && sig.numberOfArguments > 2) argType = [sig getArgumentTypeAtIndex:2][0];
+            SLLog(@"VISIT 隐身：setVisitedUid 参数类型=%c", argType);
             IMP uorig = method_getImplementation(um);
-            method_setImplementation(um, imp_implementationWithBlock(^void(id self_, long long uid) {
-                BOOL stealth = NO;
-                @try { stealth = SLVisitStealthOn(); } @catch (NSException *e) { stealth = NO; }
-                SLLog(@"VISIT KSUProfilePackage visitedUid=%lld 隐身=%@", uid, (NSString *)(stealth ? @"开" : @"关"));
-                SLVisitLogStack(@"setVisitedUid");
-                ((void (*)(id, SEL, long long))uorig)(self_, usel, stealth ? (long long)0 : uid);
-            }));
+            if (argType == 'd') {
+                method_setImplementation(um, imp_implementationWithBlock(^void(id self_, double uid) {
+                    BOOL stealth = NO;
+                    @try { stealth = SLVisitStealthOn(); } @catch (NSException *e) { stealth = NO; }
+                    SLLog(@"VISIT KSUProfilePackage visitedUid=%.0f 隐身=%@", uid, (NSString *)(stealth ? @"开" : @"关"));
+                    SLVisitLogStack(@"setVisitedUid");
+                    ((void (*)(id, SEL, double))uorig)(self_, usel, stealth ? 0.0 : uid);
+                }));
+            } else if (argType == 'f') {
+                method_setImplementation(um, imp_implementationWithBlock(^void(id self_, float uid) {
+                    BOOL stealth = NO;
+                    @try { stealth = SLVisitStealthOn(); } @catch (NSException *e) { stealth = NO; }
+                    SLLog(@"VISIT KSUProfilePackage visitedUid=%.0f 隐身=%@", (double)uid, (NSString *)(stealth ? @"开" : @"关"));
+                    SLVisitLogStack(@"setVisitedUid");
+                    ((void (*)(id, SEL, float))uorig)(self_, usel, stealth ? 0.0f : uid);
+                }));
+            } else {
+                method_setImplementation(um, imp_implementationWithBlock(^void(id self_, long long uid) {
+                    BOOL stealth = NO;
+                    @try { stealth = SLVisitStealthOn(); } @catch (NSException *e) { stealth = NO; }
+                    SLLog(@"VISIT KSUProfilePackage visitedUid=%lld 隐身=%@", uid, (NSString *)(stealth ? @"开" : @"关"));
+                    SLVisitLogStack(@"setVisitedUid");
+                    ((void (*)(id, SEL, long long))uorig)(self_, usel, stealth ? (long long)0 : uid);
+                }));
+            }
             SLLog(@"VISIT 隐身：已挂 KSUProfilePackage.setVisitedUid");
         } else {
             SLLog(@"VISIT 隐身：没找到 KSUProfilePackage.setVisitedUid:");
+        }
+    }
+
+    // v0.1.33：探一下 KNS 侧的访客包到底有没有在进主页时被创建（descriptor 是 proto 类的入口）
+    {
+        static NSInteger descBudget = 6;
+        NSArray<NSString *> *descClasses = @[@"KSUBatchVisitDetailPackage", @"KSUVisitDetailPackage",
+                                            @"KSUProfilePackage", @"KSKNSBatchVisitDetailPackage"];
+        for (NSString *cn in descClasses) {
+            Class c = NSClassFromString(cn);
+            SEL dsel = NSSelectorFromString(@"descriptor");
+            Method dm = c ? class_getClassMethod(c, dsel) : NULL;
+            if (!dm) { SLLog(@"VISIT 探针：%@ 没有 +descriptor", cn); continue; }
+            IMP dorig = method_getImplementation(dm);
+            NSString *clsName = cn;
+            method_setImplementation(dm, imp_implementationWithBlock(^id(id self_) {
+                if (descBudget > 0) {
+                    descBudget--;
+                    SLLog(@"VISIT descriptor %@ 隐身=%@", clsName, (NSString *)(SLVisitStealthOn() ? @"开" : @"关"));
+                    SLVisitLogStack([@"descriptor " stringByAppendingString:clsName]);
+                }
+                return ((id (*)(id, SEL))dorig)(self_, dsel);
+            }));
+            SLLog(@"VISIT 探针：已挂 %@.descriptor", cn);
         }
     }
 }
@@ -955,7 +1004,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.32 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.33 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
