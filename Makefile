@@ -20,6 +20,7 @@ ShenglinKuaishou_FILES = Tweak/Tweak.x \
 	Tweak/SLProfile.m \
 	Tweak/SLBallCommand.m \
 	Tweak/SLAPIBackup.m \
+	Tweak/SLBackupActions.m \
 	Tweak/SLTrimController.m \
 	Tweak/SLPCMTool.m \
 	Tweak/SLKSAudioWriter.m \
