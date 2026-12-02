@@ -1,6 +1,6 @@
 Package: com.taylorchen.shenglinkuaishou
 Name: 声临·快手版 (ShenglinKuaishou)
-Version: 0.1.28
+Version: 0.1.29
 Architecture: iphoneos-arm64
 Description: 快手评论区录音转 AI 音色，悬浮球与设置页沿用声临·陌陌版。
 Maintainer: CN-TaylorChen
