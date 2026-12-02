@@ -11,9 +11,68 @@
 #import "SLAlignBox.h"
 #import "SLGlass.h"
 #import "SLLog.h"
-#import "SLFishModelController.h"
 #import "SLAPIBackup.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+
+#pragma mark - Fish 模型选项行（v0.1.25：每项一张独立圆角卡）
+
+@interface SLFishModelOptionCell : UITableViewCell
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UILabel *name;
+@property (nonatomic, strong) UILabel *note;
+@property (nonatomic, strong) UIImageView *tick;
+@end
+
+@implementation SLFishModelOptionCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.contentView.backgroundColor = [UIColor clearColor];
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _card = [[UIView alloc] initWithFrame:CGRectZero];
+        _card.backgroundColor = SLGlassCellColor();
+        _card.layer.cornerRadius = 12.0;
+        _card.layer.cornerCurve = kCACornerCurveContinuous;
+        _card.layer.borderWidth = 0.8;
+        _card.layer.borderColor = SLGlassHairlineColor().CGColor;
+        [self.contentView insertSubview:_card atIndex:0];
+
+        _name = [[UILabel alloc] initWithFrame:CGRectZero];
+        _name.font = [UIFont systemFontOfSize:15];
+        _name.textColor = [UIColor labelColor];
+        [_card addSubview:_name];
+
+        _note = [[UILabel alloc] initWithFrame:CGRectZero];
+        _note.font = [UIFont systemFontOfSize:11];
+        _note.textColor = [UIColor tertiaryLabelColor];
+        [_card addSubview:_note];
+
+        _tick = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"checkmark"]];
+        _tick.tintColor = [UIColor systemBlueColor];
+        _tick.contentMode = UIViewContentModeCenter;
+        _tick.hidden = YES;
+        [_card addSubview:_tick];
+    }
+    return self;
+}
+
+// 每张卡左右各缩进 20，上下留 3 的缝；相邻行加起来 6pt 间隔
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat h = self.contentView.bounds.size.height;
+    _card.frame = CGRectMake(20, 3, w - 40, h - 6);
+    CGFloat cw = _card.bounds.size.width;
+    _name.frame = CGRectMake(14, 7, cw - 60, 20);
+    _note.frame = CGRectMake(14, 27, cw - 60, 15);
+    _tick.frame = CGRectMake(cw - 34, (_card.bounds.size.height - 22) / 2.0, 22, 22);
+}
+
+@end
 
 #pragma mark - 输入行 Cell（label + 输入框 + 眼睛按钮）
 
@@ -120,6 +179,7 @@ static UIView *AWECAMakeHeader(NSString *text, CGFloat x, CGFloat width) {
     AWECATTSManager *_mgr;
     BOOL _advancedExpanded;   // v0.4.5：TOS 与识别资源 ID 合并成一组，共用这个折叠开关
     CGFloat _awecaLeading;    // v0.4.9.6：统一左基线（单元格文字左边缘）
+    BOOL _fishModelExpanded;  // v0.1.25：模型选项是否原地展开
 }
 
 // v0.4.6：跟主面板一致，改用 insetGrouped 圆角卡片样式
@@ -258,7 +318,9 @@ static NSString *AWECATrimStr(NSString *s) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
     if (section == 0) return 2;                       // 火山：App ID + API Key
-    if (section == 1) return 2;                       // Fish：API Key + 模型
+    if (section == 1) {                               // Fish：API Key + 模型（展开时多 4 行选项）
+        return 2 + (_fishModelExpanded ? 4 : 0);
+    }
     if (section == 3) return 2;                       // 备份：导出 / 还原
     return 1 + (_advancedExpanded ? 5 : 0);   // 高级：1 个折叠行 + 5 个字段（TOS 4 个 + 识别资源 ID）
 }
@@ -278,6 +340,11 @@ static NSString *AWECATrimStr(NSString *s) {
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     (void)tableView;
     return section == 0 ? 26 : 22;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1 && indexPath.row >= 2) return 56.0;
+    return UITableViewAutomaticDimension;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -339,7 +406,21 @@ static NSString *AWECATrimStr(NSString *s) {
         return cell;
     }
 
-    // v0.1.23：Fish 模型行 —— 右侧直接显示当前档位，点开四选一
+    // v0.1.25：Fish 组 —— 0 行 Key，1 行模型标题，展开时 2..5 行是四个模型选项
+    if (indexPath.section == 1 && indexPath.row >= 2) {
+        static NSString *optId = @"fishmodelopt";
+        SLFishModelOptionCell *cell = [tableView dequeueReusableCellWithIdentifier:optId];
+        if (!cell) cell = [[SLFishModelOptionCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:optId];
+        NSArray *rows = [self aweca_fishModelRows];
+        NSArray *row = rows[indexPath.row - 2];
+        cell.name.text = row[0];
+        cell.note.text = row[1];
+        NSString *cur = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
+        cell.tick.hidden = ![cur isEqualToString:row[0]];
+        cell.separatorInset = UIEdgeInsetsMake(0, tableView.bounds.size.width, 0, 0);
+        return cell;
+    }
+
     if (indexPath.section == 1 && indexPath.row == 1) {
         static NSString *modelId = @"fishmodel";
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:modelId];
@@ -350,7 +431,8 @@ static NSString *AWECATrimStr(NSString *s) {
         cell.detailTextLabel.font = [UIFont systemFontOfSize:15];
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         cell.detailTextLabel.text = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
-        cell.accessoryType = UITableViewCellAccessoryNone;   // 设置页的行都没有箭头，保持一致
+        cell.accessoryView = [self aweca_chevronExpanded:_fishModelExpanded];
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
 
@@ -377,7 +459,7 @@ static NSString *AWECATrimStr(NSString *s) {
 
     NSInteger f = -1;
     if (indexPath.section == 0) f = indexPath.row;                 // 0/1
-    else if (indexPath.section == 1) f = 2;                        // Fish Key
+    else if (indexPath.section == 1) f = 2;                        // Fish Key（只有第 0 行走这里）
     else f = [self aweca_fieldIndexInExtraRow:indexPath.row];
 
     AWECAAPIFieldCell *cell = [tableView dequeueReusableCellWithIdentifier:@"field" forIndexPath:indexPath];
@@ -423,9 +505,23 @@ static NSString *AWECATrimStr(NSString *s) {
         else [self aweca_pickBackup];
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 1) {
-        [self aweca_pickFishModel];
-        return;
+    if (indexPath.section == 1) {
+        if (indexPath.row == 1) {
+            _fishModelExpanded = !_fishModelExpanded;
+            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+                          withRowAnimation:UITableViewRowAnimationFade];
+            return;
+        }
+        if (indexPath.row >= 2) {
+            NSArray *rows = [self aweca_fishModelRows];
+            NSString *model = rows[indexPath.row - 2][0];
+            _fishModelExpanded = NO;
+            [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1]
+                          withRowAnimation:UITableViewRowAnimationFade];
+            [self aweca_setFishModel:model];
+            return;
+        }
+        return;   // 第 0 行是输入框，不处理
     }
     if (indexPath.section == 2 && indexPath.row == 0) {
         _advancedExpanded = !_advancedExpanded;
@@ -436,17 +532,13 @@ static NSString *AWECATrimStr(NSString *s) {
 
 #pragma mark - Fish 模型（v0.1.23）
 
-- (void)aweca_pickFishModel {
-    SLFishModelController *vc = [[SLFishModelController alloc] init];
-    vc.currentModel = _mgr.fishModel.length ? _mgr.fishModel : @"s2.1-pro-free";
-    __weak typeof(self) weakSelf = self;
-    vc.onModelSelected = ^(NSString *model) {
-        __strong typeof(weakSelf) self2 = weakSelf;
-        [self2 aweca_setFishModel:model];
-    };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [self presentViewController:nav animated:YES completion:nil];
+- (NSArray<NSArray<NSString *> *> *)aweca_fishModelRows {
+    return @[
+        @[@"s2.1-pro-free", @"免费档 · 不花钱，日常够用"],
+        @[@"s2.1-pro",      @"付费档 · 音质更好"],
+        @[@"s2-pro",        @"旗舰档 · 音质最好，按量计费"],
+        @[@"s1",            @"旧版 · 情绪标签用圆括号"],
+    ];
 }
 
 // [开心] -> (开心)：只换最外层那一对括号，中间内容不动
