@@ -647,16 +647,25 @@ static void SLProbeDumpMethods(NSString *clsName) {
           SLProbeClip([clsm componentsJoinedByString:@", "], 2000));
 }
 
-// v0.1.27：上一版 dump 按类名排序 + 只取前 40 个，KNS 那些真正关键的类排在后面，全被截掉了。
-// 这一版改两件事：
-// 1) 优先整份 dump 主页那几个 VC / Container（上报一定从页面生命周期里发出去）；
-// 2) 其余快手类只打「带 report / visit / track / record / profile 字样」的方法名，
-//    体积小、信息密度高，关键字就在方法名上。
+// v0.1.28：上一版两个坑都堵掉：
+// 1) 筛查按类名顺序跑，KSLive* 数量最多，200 行上限一到，KNS/Profile 那些关键类全被跳过；
+// 2) 真正的主页 VC（KSUserProfileViewController）在扫描那一刻还没进类列表，dump 没覆盖到。
+// 现在改成「白名单直取（NSClassFromString）+ 整份 dump」，其余类只留类名跟访客/主页/账号
+// 相关的，并把直播/评论/礼物这些无关前缀先排掉。
+
+static NSArray<NSString *> *SLProbeFocusClasses(void) {
+    return @[@"KSUserProfileViewController", @"KSUserProfileContainer",
+             @"KSKNSVisitDetailPackage", @"KSKNSBatchVisitDetailPackage",
+             @"KSKNSVisitDetailPackageCompanion", @"KSKNSBatchVisitDetailPackageCompanion",
+             @"KSProfileVisitorInfo", @"KSIMVisitedRecordHelper",
+             @"KSGUVisitorManager", @"KSFriendTabVisitorRequest",
+             @"KSProfileClosedVisitorConfig", @"KSAccountVisitorInterceptItem"];
+}
 
 static BOOL SLProbeSelectorLooksHot(NSString *sel) {
     NSString *l = sel.lowercaseString;
     return [l containsString:@"visit"] || [l containsString:@"report"] ||
-           [l containsString:@"track"] || [l containsString:@"record"] ||
+           [l containsString:@"record"] || [l containsString:@"track"] ||
            [l containsString:@"profile"] || [l containsString:@"expose"];
 }
 
@@ -682,43 +691,50 @@ static BOOL SLProbeDumpHotSelectors(NSString *clsName, Class cls) {
     return YES;
 }
 
+// 跟访客/主页有关的类名才筛方法；直播、评论、礼物一律不看不打
+static BOOL SLProbeClassWorthScanning(NSString *name) {
+    NSString *l = name.lowercaseString;
+    if ([l hasPrefix:@"kslive"] || [l hasPrefix:@"kssllive"]) return NO;
+    if ([l containsString:@"gift"] || [l containsString:@"beauty"] || [l containsString:@"beautify"]) return NO;
+    if ([l containsString:@"visit"] || [l containsString:@"visitor"]) return YES;
+    if ([l containsString:@"profile"] || [l containsString:@"userdetail"]) return YES;
+    if ([l containsString:@"account"] && [l containsString:@"intercept"]) return YES;
+    return NO;
+}
+
 static void SLProbeVisitScan(void) {
     @autoreleasepool {
+        // 第一优先：白名单直取，整份 dump（不依赖类列表快照，页面刚起来也能拿到）
+        NSArray *focus = SLProbeFocusClasses();
+        SLLog(@"VISIT 白名单 dump：%@", [focus componentsJoinedByString:@", "]);
+        for (NSString *c in focus) SLProbeDumpMethods(c);
+
+        // 第二优先：名字跟访客/主页相关的类，只打关键方法名
         int count = objc_getClassList(NULL, 0);
         if (count <= 0) return;
         Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)count);
         if (!classes) return;
         count = objc_getClassList(classes, count);
-
-        // 第一优先：主页相关类，整份 dump（最多 10 个）
-        NSMutableArray<NSString *> *profileCls = [NSMutableArray array];
-        NSMutableArray<NSString *> *kuaishouCls = [NSMutableArray array];
+        NSMutableArray<NSString *> *cands = [NSMutableArray array];
         for (int i = 0; i < count; i++) {
             NSString *name = NSStringFromClass(classes[i]);
             if (!name.length) continue;
-            NSString *lower = name.lowercaseString;
             BOOL ks = [name hasPrefix:@"KS"] || [name hasPrefix:@"AWE"] || [name hasPrefix:@"KNS"];
             if (!ks) continue;
-            if ([lower containsString:@"userprofile"] || [lower containsString:@"profileviewcontroller"] ||
-                [lower containsString:@"profilecontainer"]) {
-                if (profileCls.count < 10) [profileCls addObject:name];
-            }
-            [kuaishouCls addObject:name];
+            if ([focus containsObject:name]) continue;      // 上面已经 dump 过
+            if (!SLProbeClassWorthScanning(name)) continue;
+            [cands addObject:name];
         }
         free(classes);
 
-        SLLog(@"VISIT 主页类 %lu 个：%@", (unsigned long)profileCls.count,
-              [profileCls componentsJoinedByString:@", "]);
-        for (NSString *c in profileCls) SLProbeDumpMethods(c);
-
-        // 第二优先：全量快手类里，只挑方法名带关键字的打出来
-        SLLog(@"VISIT 开始筛方法名（快手类共 %lu 个）", (unsigned long)kuaishouCls.count);
+        SLLog(@"VISIT 待筛类 %lu 个：%@", (unsigned long)cands.count,
+              [cands componentsJoinedByString:@", "]);
         NSInteger printed = 0;
-        for (NSString *c in kuaishouCls) {
+        for (NSString *c in cands) {
             Class cls = NSClassFromString(c);
             if (!cls) continue;
             if (SLProbeDumpHotSelectors(c, cls)) {
-                if (++printed >= 200) { SLLog(@"VISIT 命中行已达上限 200，剩下跳过"); break; }
+                if (++printed >= 120) { SLLog(@"VISIT 命中行达上限 120，剩下的跳过"); break; }
             }
         }
         SLLog(@"VISIT 方法名筛查结束");
@@ -828,7 +844,7 @@ static void SLInstallAllSwizzles(void) {
             SLLog(@"PREFS 安装失败: %@", e);
         }
 
-        SLLog(@"==== 声临·快手版 v0.1.27 loading into %@ ====",
+        SLLog(@"==== 声临·快手版 v0.1.28 loading into %@ ====",
               [[NSBundle mainBundle] bundleIdentifier] ?: @"(nil)");
 
         // 悬浮球最优先起来：它是唯一入口，坏在别的装配后面就永远看不到。
